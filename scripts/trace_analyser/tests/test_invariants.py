@@ -341,6 +341,150 @@ class TestSpecificShapes(unittest.TestCase):
         self.assertEqual(fired(findings), set(),
                          "the arbiter doing its job must be silent")
 
+    # -- dictation-loss invariants, built from real 2026-11/12 lines ---------
+
+    def test_a_failed_start_closes_the_capture(self):
+        """2026-12-05: reported as a microphone left open for 101 minutes."""
+        raw = (
+            '[2026-12-05 15:43:27.250] [········]          capture.start '
+            '{"device":"MacBook Air Microphone","rate":48000}\n'
+            '[2026-12-05 15:43:27.446] [········]          '
+            'capture.start_failed {"error":"build_input_stream(f32): The '
+            'requested stream configuration is not supported by the '
+            'device."}\n'
+            '[2026-12-05 17:24:44.976] [········]          capture.start '
+            '{"device":"MacBook Air Microphone","rate":48000}\n'
+            '[2026-12-05 17:24:45.213] [········]          '
+            'capture.start_failed {"error":"unsupported"}\n'
+        )
+        _, findings = _analyse_text(raw)
+        self.assertNotIn("capture-stop-missing", fired(findings))
+        self.assertNotIn("capture-stop-without-start", fired(findings))
+
+    REJECTED = (
+        '[2026-12-15 13:23:13.600] [········]          capture.start '
+        '{"device":"MacBook Air Microphone","rate":48000}\n'
+        '[2026-12-15 13:23:17.285] [········]          capture.stop '
+        '{"device":"MacBook Air Microphone","samples":179712}\n'
+        '[2026-12-15 13:23:17.370] [········]          dictation.rejected '
+        '{"reason":"error.rate_limit_exceeded"}\n'
+        '[2026-12-15 13:23:17.374] [········]          '
+        'ui.recording.process_failed {}\n'
+        '[2026-12-15 13:23:30.000] [········]          capture.start '
+        '{"device":"MacBook Air Microphone","rate":48000}\n'
+    )
+
+    def test_rejected_after_capture_reports_reason_and_seconds(self):
+        _, findings = _analyse_text(self.REJECTED)
+        hit = [f for f in findings
+               if f.invariant == "dictation-rejected-after-capture"]
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(hit[0].severity, ERROR)
+        self.assertEqual(hit[0].detail["reason"], "error.rate_limit_exceeded")
+        self.assertAlmostEqual(hit[0].detail["audio_secs"], 3.74, places=2)
+
+    def test_a_rejection_is_not_also_a_handoff_loss(self):
+        """One incident, one finding: the rejection check owns this shape."""
+        _, findings = _analyse_text(self.REJECTED)
+        self.assertNotIn("capture-handoff-missing", fired(findings))
+
+    def test_a_rejection_with_no_capture_loses_nothing(self):
+        raw = ('[2026-12-15 13:23:17.370] [········]          '
+               'dictation.rejected {"reason":"error.rate_limit_exceeded"}\n')
+        _, findings = _analyse_text(raw)
+        self.assertNotIn("dictation-rejected-after-capture", fired(findings))
+
+    def test_capture_then_nothing_then_relaunch_is_a_handoff_error(self):
+        """capture-stop-without-dictation was folded into this check.
+
+        2026-11-22: capture.stop 55296 samples, nothing, app.launched 85 min
+        later. capture-handoff-missing already reports it as an ERROR, so a
+        second invariant would have said the same thing twice.
+        """
+        raw = (
+            '[2026-11-22 16:19:15.960] [········]          capture.start '
+            '{"device":"MacBook Air Microphone","rate":16000}\n'
+            '[2026-11-22 16:19:19.403] [········]          capture.stop '
+            '{"device":"MacBook Air Microphone","samples":55296}\n'
+            '[2026-11-22 17:44:00.000] [········]          app.launched '
+            '{"version":"3.2.6"}\n'
+        )
+        _, findings = _analyse_text(raw)
+        hit = [f for f in findings if f.invariant == "capture-handoff-missing"]
+        self.assertEqual([f.severity for f in hit], [ERROR])
+        self.assertIn("relaunched", hit[0].summary)
+        self.assertEqual(len(hit), 1)
+
+    def test_a_too_short_tap_is_not_a_lost_recording(self):
+        raw = (
+            '[2026-11-30 09:57:58.509] [········]          hotkey.release '
+            '{}\n'
+            '[2026-11-30 09:57:58.512] [········]          '
+            'ui.recording.too_short {"ms":8}\n'
+            '[2026-11-30 09:57:58.613] [········]          capture.start '
+            '{"device":"MacBook Air Microphone","rate":48000}\n'
+            '[2026-11-30 09:57:58.950] [········]          capture.stop '
+            '{"device":"MacBook Air Microphone","samples":8192}\n'
+            '[2026-11-30 09:58:10.000] [········]          capture.start '
+            '{"device":"MacBook Air Microphone","rate":48000}\n'
+        )
+        _, findings = _analyse_text(raw)
+        self.assertNotIn("capture-handoff-missing", fired(findings))
+
+    DEATH = (
+        '[2026-12-07 16:00:14.008] [0009-9b68] + 5000ms whisper.response '
+        '{"chars":3148}\n'
+        '[2026-12-07 16:00:14.106] [0009-9b68] + 5098ms '
+        'screen_context.block {"chars":12}\n'
+        '[2026-12-07 16:00:20.183] [········]          app.launched '
+        '{"version":"3.2.6"}\n'
+    )
+
+    def test_transcript_lost_on_death(self):
+        _, findings = _analyse_text(self.DEATH + (
+            '[2026-12-07 16:05:00.000] [········]          hotkey.tap_armed '
+            '{}\n') * 4)
+        hit = [f for f in findings if f.invariant == "transcript-lost-on-death"]
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(hit[0].severity, ERROR)
+        self.assertEqual(hit[0].detail["chars"], 3148)
+
+    def test_a_recovered_transcript_is_not_lost(self):
+        raw = self.DEATH + (
+            '[2026-12-07 16:00:21.000] [········]          '
+            'dictation.recovered {"trace_id":"0009-9b68","chars":3148,'
+            '"age_s":7,"to":"clipboard"}\n'
+            '[2026-12-07 16:05:00.000] [········]          hotkey.tap_armed '
+            '{}\n') * 1
+        _, findings = _analyse_text(raw + (
+            '[2026-12-07 16:05:01.000] [········]          hotkey.tap_armed '
+            '{}\n') * 4)
+        self.assertNotIn("transcript-lost-on-death", fired(findings))
+
+    def test_a_recovery_for_another_dictation_does_not_count(self):
+        raw = self.DEATH + (
+            '[2026-12-07 16:00:21.000] [········]          '
+            'dictation.recovered {"trace_id":"0001-aaaa","chars":9}\n')
+        _, findings = _analyse_text(raw + (
+            '[2026-12-07 16:05:01.000] [········]          hotkey.tap_armed '
+            '{}\n') * 4)
+        self.assertIn("transcript-lost-on-death", fired(findings))
+
+    def test_paste_repair_grading(self):
+        base = ('[2026-12-10 15:47:07.473] [0027-f6d8] + 9788ms paste.repair '
+                '{"dur_ms":1,"expected_chars":608,"landed":"To be launching '
+                'the dash when we","landed_chars":32,"outcome":"%s",'
+                '"range":[1,32]}\n')
+        pad = ('[2026-12-10 15:48:00.000] [········]          '
+               'hotkey.tap_armed {}\n') * 4
+        _, findings = _analyse_text(base % "skipped_selection_unconfirmed" + pad)
+        hit = [f for f in findings
+               if f.invariant == "paste-repair-skipped-on-prefix"]
+        self.assertEqual([f.severity for f in hit], [WARN])
+        self.assertFalse(hit[0].detail["prefix_tested"])
+        _, findings = _analyse_text(base % "repaired" + pad)
+        self.assertNotIn("paste-repair-skipped-on-prefix", fired(findings))
+
     def test_a_coalesced_keychain_read_is_not_a_regression(self):
         """lock_wait_ms > 0 is single-flighting working, not a second read."""
         raw = (

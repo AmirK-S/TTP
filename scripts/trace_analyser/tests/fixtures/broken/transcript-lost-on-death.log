@@ -1,0 +1,15 @@
+[2026-09-01 10:00:00.010] [········]          app.launched {"arch":"aarch64","os":"macos","version":"3.1.6"}
+[2026-09-01 10:00:00.020] [········]          hotkey.press {"flags":"0x800000","held_ms":160}
+[2026-09-01 10:00:00.021] [········]          state.transition {"from":"Idle","to":"Recording"}
+[2026-09-01 10:00:00.061] [········]          capture.start {"channels":1,"device":"MacBook Air Microphone","format":"F32","is_os_default":true,"preferred":null,"rate":48000}
+[2026-09-01 10:00:05.061] [········]          hotkey.release {"flags":"0x0"}
+[2026-09-01 10:00:05.062] [········]          state.transition {"from":"Recording","to":"Processing"}
+[2026-09-01 10:00:05.462] [········]          capture.stop {"default_now":"MacBook Air Microphone","device":"MacBook Air Microphone","device_changed":false,"samples":240000}
+[2026-09-01 10:00:05.472] [0009-9b68] +     0ms dictation.start {"kind":"recording","verbose":false}
+[2026-09-01 10:00:05.482] [0009-9b68] +   900ms whisper.response {"chars":3148,"dur_ms":900}
+[2026-09-01 10:00:05.492] [0009-9b68] +  1000ms screen_context.block {"chars":12}
+[2026-09-01 10:00:11.492] [········]          app.launched {"arch":"aarch64","os":"macos","version":"3.2.6"}
+[2026-09-01 10:00:12.492] [········]          hotkey.tap_armed {}
+[2026-09-01 10:00:13.492] [········]          hotkey.tap_armed {}
+[2026-09-01 10:00:14.492] [········]          hotkey.tap_armed {}
+[2026-09-01 10:00:15.492] [········]          hotkey.tap_armed {}
