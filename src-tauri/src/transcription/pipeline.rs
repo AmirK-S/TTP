@@ -3429,6 +3429,14 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
         return Err("No speech detected".to_string());
     }
 
+    // Whisper has answered, and until this dictation finishes its words exist
+    // nowhere else: on 2026-12-07 a 287-second dictation (`0009-9b68`) died
+    // with its process during polish. From here they are also on disk, and the
+    // next launch recovers them if this function never reaches its end. Every
+    // exit below deletes the file, except `clipboard_write_failed`. See
+    // `pending.rs`.
+    let pending = super::pending::PendingFile::begin(app, &trace, &raw_text);
+
     // Filter out dictionary-induced hallucinations: if the entire transcription
     // is just 1-2 words that all appear in the dictionary, Whisper likely
     // hallucinated a glossary word on silence rather than transcribing real
@@ -3476,6 +3484,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             // this is a branch that decides they said nothing. It is reclaimed
             // by `sweep_stale_audio` after 24 h like every other backup.
             emit_progress(app, "error", "error.filtered_not_speech", None);
+            if let Some(p) = &pending {
+                p.finish(&trace);
+            }
             trace.abort(
                 "glossary_ghost",
                 serde_json::json!({
@@ -3531,6 +3542,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             // this is a branch that decides they said nothing. It is reclaimed
             // by `sweep_stale_audio` after 24 h like every other backup.
             emit_progress(app, "error", "error.filtered_not_speech", None);
+            if let Some(p) = &pending {
+                p.finish(&trace);
+            }
             trace.abort(
                 "prompt_introducer_leak",
                 serde_json::json!({
@@ -3596,6 +3610,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
         // The single most opaque drop in the pipeline: Whisper returned real
         // characters and we deleted all of them. The `whisper.response` line
         // above holds what was dropped (text included when diagnostics are on).
+        if let Some(p) = &pending {
+            p.finish(&trace);
+        }
         trace.abort(
             "hallucination",
             serde_json::json!({
@@ -3894,6 +3911,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             "entries": crate::dictionary::store::get_dictionary().len(),
         }),
     );
+    if let Some(p) = &pending {
+        p.final_text_known(&trace, &final_text);
+    }
 
     // Dictating right after a word ("Bonjour|") would otherwise paste as
     // "Bonjourje voulais". Only when the paste still goes to the app the
@@ -3927,6 +3947,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
         // not even on the clipboard. This return wrote nothing to the trace,
         // so the dictation simply stopped mid-timeline with no finish line.
         trace.timed("clipboard.write", &clip_span, serde_json::json!({ "ok": false }));
+        // The pending file is kept on purpose, the one exit that does: the
+        // text reached neither the app, the clipboard nor history, so it is
+        // the only copy left, and the next launch recovers it.
         trace.abort("clipboard_write_failed", serde_json::json!({ "error": e.clone() }));
         emit_progress(app, "error", "error.clipboard_write_failed", None);
         notify(app, &crate::i18n::tr("notification.clipboardFailed"));
@@ -4334,6 +4357,11 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
     // AUDI-02: Delete backup only after successful transcription
     if let Some(ref bp) = backup_path {
         super::backup::remove_backup(bp);
+    }
+    // The text is in the app or on the clipboard, and in history when that is
+    // on: the pending copy has done its job.
+    if let Some(p) = &pending {
+        p.finish(&trace);
     }
     trace.stage("files.cleaned", serde_json::Value::Null);
 

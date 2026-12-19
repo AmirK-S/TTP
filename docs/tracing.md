@@ -380,6 +380,30 @@ Each of these also writes one WARN line to `ttp.log` naming the trace id, so a
 user who only attaches `ttp.log` to a bug report still shows that a dictation
 was dropped and why.
 
+## When the process dies mid-dictation
+
+On 2026-12-07 a 287-second dictation (`0009-9b68`) came back from Whisper as
+3,148 characters, and the process died about six seconds later, during the
+polish call: no `app.panic`, no crash report, relaunched six seconds after.
+The text existed nowhere but the trace, and only because diagnostics was on.
+
+Since then, as soon as Whisper has answered with text, the pipeline writes
+`pending/<trace-id>.json` in the app data directory: Whisper's text, the trace
+id, the time, and the bundle id of the frontmost app. Once polish and the
+dictionary have run, the file is rewritten with the text about to be pasted.
+Each write goes through a temp file, an fsync and a rename, on the blocking
+pool, so the fsync never sits between Whisper and the paste. A write that
+fails says so on `degraded {"site":"pending.write"}`; nothing is traced when
+it works.
+
+The file is deleted when the dictation reaches `files.cleaned` (the text is in
+the app or on the clipboard, and in history when that is on), and on the three
+drops after Whisper: `glossary_ghost`, `prompt_introducer_leak` and
+`hallucination`. It is **kept on purpose** in one exit only,
+`clipboard_write_failed`, where the text reached neither the app, the
+clipboard nor history: the file is then its only copy. A dictation that ends
+in `no_speech` or earlier never had text, so never had a file.
+
 ## `degraded` — the failures that were swallowed
 
 Seven defects in this app stayed invisible for weeks because every layer
@@ -408,6 +432,8 @@ grep ' degraded ' ttp-trace.log
 | `keychain.csprng` | The OS CSPRNG failed. Exotic, and worth knowing about. |
 | `settings.fsync` | `sync_all` on the temp settings file failed, so the atomic-rename write installed a file whose bytes are not on disk. `architecture.md` advertises "a crash mid-write can never corrupt the live settings file"; this line is that guarantee reporting its own absence. `installed:false` — the temp file was removed and the error was returned as well as recorded. |
 | `capture.reclaim` | The Idle backstop could not close an orphaned capture: either `STATE`'s lock was poisoned, or the arbiter and `STATE` disagreed about whether a capture was live. **This one is not benign.** The whole 11-hour-microphone guarantee rests on those two agreeing, so a line here means the guarantee is unverified for that cycle. `check_trace.py` reports it as `capture-arbiter-left-live`. |
+| `pending.write` | The safety copy of a dictation's text could not be written; `step` is `dir`, `create`, `write`, `fsync`, `rename` or `serialize`. The dictation carries on. If the process then dies before it finishes, its words are lost, as every dictation's were before 2026-12. |
+| `pending.delete` | The safety copy of a finished or dropped dictation could not be deleted. The next launch will hand that text back although the dictation did finish. |
 
 A `degraded` line is not an error. It is the sentence "we carried on without
 this", written down.
