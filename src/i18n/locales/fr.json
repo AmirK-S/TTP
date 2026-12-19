@@ -95,7 +95,7 @@
     "accessibilityRegrantTitle": "TTP · Réautoriser l'Accessibilité",
     "accessibilityRegrantBody": "Après mise à jour : ouvre Réglages Système → Accessibilité, retire TTP (−), puis rajoute-le (+) et sélectionne TTP.",
     "dictationRecoveredHistory": "TTP s'est fermé avant la fin d'une dictée. Ton texte est dans l'historique.",
-    "dictationRecoveredClipboard": "TTP s'est fermé avant la fin d'une dictée. Ton texte est dans le presse-papiers : colle-le avec Cmd+V."
+    "dictationRecoveredClipboard": "TTP s'est fermé avant la fin d'une dictée. Ton texte est dans le presse-papiers, prêt à être collé."
   },
   "dialog": {
     "clearDictionary": {

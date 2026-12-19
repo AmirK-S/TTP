@@ -95,7 +95,7 @@
     "accessibilityRegrantTitle": "TTP · Re-grant Accessibility",
     "accessibilityRegrantBody": "After update: open System Settings → Accessibility, remove TTP (−), then re-add it (+) and select TTP.",
     "dictationRecoveredHistory": "TTP closed before a dictation finished. Your text is in History.",
-    "dictationRecoveredClipboard": "TTP closed before a dictation finished. Your text is on the clipboard: paste it with Cmd+V."
+    "dictationRecoveredClipboard": "TTP closed before a dictation finished. Your text is on the clipboard, ready to paste."
   },
   "dialog": {
     "clearDictionary": {
