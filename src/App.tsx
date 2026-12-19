@@ -1,25 +1,20 @@
 // TTP - Talk To Paste
-// Main App component - handles mic recording control and auto-update checking
+// Main App component - What's New and auto-update checking. The microphone is
+// driven from Rust (src-tauri/src/capture_driver.rs), not from this window.
 
 import { useEffect } from 'react';
 import { safeInvoke } from './lib/safeInvoke';
-import { useRecordingControl } from './hooks/useRecordingControl';
 import { useUpdater } from './hooks/useUpdater';
 
 /**
  * Main App component - this window is hidden by default.
- * TTP runs from the system tray, but this component handles
- * the mic recording control by listening to backend state changes
- * and checks for updates automatically on launch + every 4 hours.
+ * TTP runs from the system tray. This component shows What's New after an
+ * update and checks for updates on launch + every 4 hours.
+ *
+ * It used to drive the microphone too (useRecordingControl), but a hidden
+ * window is throttled by macOS, and every dictation waited on it twice.
  */
 function App() {
-  // This hook listens for recording state changes from the backend
-  // and drives the in-house cpal capture (src-tauri/src/audio_capture.rs).
-  useRecordingControl({
-    onRecordingComplete: () => {},
-    onError: () => {},
-  });
-
   // Check if we should show the "What's New" popup after an update.
   //
   // Skips on first launch: the user is in the onboarding wizard for the

@@ -197,6 +197,15 @@ impl AppState {
         // know how long that frame lasts, and hiding here would cut it off.
 
         app.emit("recording-state-changed", &state).ok();
+
+        // Open and close the microphone from here rather than from the
+        // webview's reaction to the event above. See `crate::capture_driver`.
+        if state == RecordingState::Recording && old_state != RecordingState::Recording {
+            crate::capture_driver::request(crate::capture_driver::Command::Start);
+        } else if old_state == RecordingState::Recording && state == RecordingState::Processing {
+            let held = self.recording_started_at.map(|t| t.elapsed());
+            crate::capture_driver::request(crate::capture_driver::Command::Stop { held });
+        }
     }
 
     pub fn is_recording(&self) -> bool {

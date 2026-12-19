@@ -678,6 +678,9 @@ async fn start_recording_inner<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(
             "channels": config.channels(),
             "format": format!("{:?}", config.sample_format()),
             "sample_limit": sample_limit,
+            // Permission check, device lookup and default config, from the
+            // start of this function. Most of a slow start, or none of it.
+            "resolve_ms": start_span.ms(),
         }),
     );
 
@@ -698,6 +701,17 @@ async fn start_recording_inner<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(
         .map_err(|e| format!("Failed to start audio stream: {}", e))?;
     let started_at = std::time::Instant::now();
     let samples_per_sec = config.sample_rate() as u64 * config.channels() as u64;
+    // Words spoken before this instant are not in the recording. A start of
+    // 12 s (2026-11-22) and 5 s (2026-12-02) went unexplained because nothing
+    // said which call took the time; `capture.start.resolve_ms` covers the
+    // lookup, this covers building and starting the stream.
+    let total_ms = start_span.ms();
+    if total_ms >= 1_000 {
+        crate::trace::event(
+            "capture.start_slow",
+            serde_json::json!({ "total_ms": total_ms, "device": device_name }),
+        );
+    }
 
     // 6. Ask permission, then stash everything in shared state for
     //    stop_recording to pick up.
@@ -1232,8 +1246,8 @@ where
     }
 }
 
-/// Forward a fatal cpal stream error to the frontend via the existing
-/// `audio-stream-error` event (already handled in useRecordingControl.ts).
+/// A fatal cpal stream error on the capture stream: the recording is lost.
+/// `crate::capture_driver` closes it and shows the error pill.
 fn handle_stream_error<R: tauri::Runtime>(app: &AppHandle<R>, e: cpal::StreamError) {
     let msg = e.to_string();
     log_error(&format!("[AudioCapture] cpal stream error: {}", msg));
@@ -1249,6 +1263,8 @@ fn handle_stream_error<R: tauri::Runtime>(app: &AppHandle<R>, e: cpal::StreamErr
     // monitor degradation path.
     let payload = serde_json::json!({ "source": "capture", "message": msg });
     app.emit("audio-stream-error", payload).ok();
+    // The recording is lost from here on: close it and tell the user.
+    crate::capture_driver::request(crate::capture_driver::Command::Abort { reason: msg });
 }
 
 fn build_save_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {

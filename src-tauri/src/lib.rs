@@ -8,6 +8,7 @@ mod audio_monitor;
 // whether one that is live still has an owner. See the module header for the
 // 10 h 57 m hot microphone it exists to prevent.
 mod capture_arbiter;
+mod capture_driver;
 mod cosmetics;
 mod credentials;
 mod dictionary;
@@ -1180,6 +1181,9 @@ pub fn run() {
             );
             consume_self_update_marker(app.handle());
             start_background_update_checks(app.handle().clone());
+            // Before anything can press the hotkey: the state machine hands
+            // every start and stop to this worker.
+            capture_driver::init(app.handle().clone());
 
             // Pay the keychain's one-time ACL evaluation now, on a blocking
             // thread nobody waits on, rather than during the first dictation
