@@ -167,6 +167,8 @@ KNOWN_STAGES = {
     "capture.start_slow", "capture.aborted", "capture.driver_lost",
     "capture.config_refused", "capture.config_fallback",
     "recording.process_failed",
+    # A pending transcript older than seven days, deleted unread at launch.
+    "pending.expired",
     # `audio.rms` below has no emitter left in the source and is kept on
     # purpose: it is the pre-`audio.signal` schema generation, 52 dictations
     # of it are in the corpus, and dropping it would list a stage the app once
