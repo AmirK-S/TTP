@@ -4568,8 +4568,19 @@ fn spawn_paste_verification(
         // the field, and say so plainly if we cannot.
         let mut repair: Option<serde_json::Value> = None;
         if let (Some((landed, range)), Some(settled)) = (&stable_partial, &after) {
-            let outcome = repair_partial_landing(&expected_text, &focused_before, settled, *range, target_app.as_deref()).await;
-            verification = if outcome == "repaired" || outcome == "late_complete" {
+            let mut notes = serde_json::json!({});
+            let outcome = repair_partial_landing(
+                &expected_text,
+                landed,
+                &focused_before,
+                settled,
+                *range,
+                target_app.as_deref(),
+                input_mark,
+                &mut notes,
+            )
+            .await;
+            verification = if matches!(outcome, "repaired" | "repaired_suffix" | "late_complete") {
                 crate::paste::Verification {
                     verdict: crate::paste::PasteVerdict::Observed,
                     evidence: "text",
@@ -4590,6 +4601,9 @@ fn spawn_paste_verification(
             });
             if crate::trace::verbose_enabled() {
                 fields["landed"] = serde_json::Value::String(landed.clone());
+            }
+            if let (Some(map), serde_json::Value::Object(extra)) = (fields.as_object_mut(), notes) {
+                map.extend(extra);
             }
             repair = Some(fields);
         }
@@ -4674,19 +4688,24 @@ fn spawn_paste_verification(
 
 /// Replace a partial landing with the text, once, if it is still ours to fix.
 ///
-/// Returns the trace slug: `repaired`, `late_complete` (the field finished
-/// filling on its own), `repair_failed`, or `skipped_<why>`.
+/// Returns the trace slug: `repaired`, `repaired_suffix` (only the missing end
+/// was typed), `late_complete` (the field finished filling on its own),
+/// `repair_failed`, or `skipped_<why>`; `notes` gets the suffix fields.
 /// Every guard is a way the field could now hold something that is not ours:
-/// the user moved to another app, started the next dictation, or edited (or
-/// sent) the message. In each case the scraps stay, the clipboard gets the
-/// text, and the pill says so — retyping over somebody's edit would be worse
-/// than the bug.
+/// the user moved to another app, started the next dictation, edited the
+/// message, or pressed Return on it. In each case the scraps stay, the
+/// clipboard gets the text, and the pill says so — retyping over somebody's
+/// edit would be worse than the bug.
+#[allow(clippy::too_many_arguments)]
 async fn repair_partial_landing(
     expected: &str,
+    landed: &str,
     before: &FocusSnapshot,
     settled: &FocusSnapshot,
     range: (usize, usize),
     target_app: Option<&str>,
+    input_mark: crate::paste::input_marks::InputMark,
+    notes: &mut serde_json::Value,
 ) -> &'static str {
     if crate::state::recording_in_progress() {
         return "skipped_recording";
@@ -4705,6 +4724,30 @@ async fn repair_partial_landing(
         }
         return "skipped_field_changed";
     }
+    // Field unchanged, but a chat app busy enough to drop our keystrokes can
+    // still be about to send on that Return. Typing now would race it.
+    if input_mark.user_returned() {
+        return "skipped_user_return";
+    }
+
+    // The start of the text arrived and the caret sits right after it: type
+    // the rest there. No selection to set and confirm, which is the step that
+    // gave up on three of the five refused repairs (Nov–Dec 2026).
+    if let Some(suffix) = crate::paste::missing_suffix(expected, landed) {
+        let end = range.0 + range.1;
+        let caret = tauri::async_runtime::spawn_blocking(crate::paste::focused_selection).await.ok().flatten();
+        if caret == Some((end, 0)) {
+            notes["suffix_chars"] = suffix.chars().count().into();
+            let text = suffix.to_string();
+            let typed = matches!(tauri::async_runtime::spawn_blocking(move || simulate_typing(&text)).await, Ok(Ok(())));
+            return if typed && reads_complete(expected, before).await { "repaired_suffix" } else { "repair_failed" };
+        }
+        // Not certain where the caret is: the selecting repair below confirms
+        // its own range, so it still gets its chance.
+        notes["suffix_skipped"] = if caret.is_some() { "caret_elsewhere" } else { "caret_unreadable" }.into();
+        notes["caret"] = caret.map_or(serde_json::Value::Null, |(at, len)| serde_json::json!([at, len]));
+    }
+
     let selected = tauri::async_runtime::spawn_blocking(move || crate::paste::select_focused_range(range.0, range.1))
         .await
         .unwrap_or(Err("join_failed"));
@@ -4720,19 +4763,29 @@ async fn repair_partial_landing(
         Ok(Ok(())) => {}
         _ => return "repair_failed",
     }
+    if reads_complete(expected, before).await {
+        "repaired"
+    } else {
+        "repair_failed"
+    }
+}
+
+/// Re-read the field until it holds the whole text, for as long as the
+/// verifier itself waits. False when it never does, or `before` had no text.
+async fn reads_complete(expected: &str, before: &FocusSnapshot) -> bool {
     let Some(before_text) = before.text.as_deref() else {
-        return "repair_failed";
+        return false;
     };
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_millis(PASTE_VERIFY_TIMEOUT_MS) {
         sleep(Duration::from_millis(PASTE_VERIFY_POLL_MS)).await;
         if let Some(now) = crate::paste::probe_focused_text().text {
             if crate::paste::assess(expected, before_text, &now) == crate::paste::Landing::Complete {
-                return "repaired";
+                return true;
             }
         }
     }
-    "repair_failed"
+    false
 }
 
 #[cfg(test)]

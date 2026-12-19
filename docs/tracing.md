@@ -238,12 +238,21 @@ anything from a missing launch line.
 Where the field reads back as text, the verifier also compares *what* arrived
 with what was typed (`paste/landing.rs`). `text_complete` says whether any read
 held the whole text. When scraps sit unchanged for 80 ms, a `paste.repair` line
-follows: the verifier selected the scraps (AX range, read back to confirm) and
-retyped the text over them. Its `outcome` is `repaired`, `late_complete` (a slow field finished on its own), `repair_failed` or
+follows. When the scraps are the *start* of the text and the caret reads back
+right after them, only the missing end is typed there (`repaired_suffix`,
+`suffix_chars` = how many characters that was): the shape of the long
+dictations into the Claude composer in Oct–Dec 2026, where whole 16-character
+chunks arrived and the rest did not. Otherwise the verifier selects the scraps
+(AX range, read back to confirm) and retypes the text over them; when the
+scraps were a start and this fallback was used, `suffix_skipped` says why
+(`caret_elsewhere`, with the `caret` read as `[start, length]`, or
+`caret_unreadable`). Its `outcome` is `repaired`, `repaired_suffix`,
+`late_complete` (a slow field finished on its own), `repair_failed` or
 `skipped_<why>` (`recording`, `app_changed`, `field_changed`: the user edited
-or sent it, `selection_no_focus` / `selection_refused` / `selection_unconfirmed`:
+or sent it, `user_return`: the user pressed Return since the injection began
+and a busy app may still send on it, `selection_no_focus` / `selection_refused` / `selection_unconfirmed`:
 the AX selection could not be placed or confirmed); `landed` carries the scraps when diagnostics are
-on. `repaired` and `late_complete` give `observed` with that `reason`; any
+on. `repaired`, `repaired_suffix` and `late_complete` give `observed` with that `reason`; any
 other outcome gives `verdict:"partial"`, puts the full text on the clipboard
 (`clipboard.recovery`) and the pill says ⌘V. Seen 2026-09-26 (`0024-8368`): 156
 characters typed into the Claude composer, 21 arrived, the last character of

@@ -78,6 +78,13 @@ pub fn mark() -> InputMark {
 }
 
 impl InputMark {
+    /// The user pressed Return since this mark. A busy chat app can still be
+    /// about to send on it, so the repair does not type after one.
+    pub fn user_returned(&self) -> bool {
+        let ret = LAST_USER_RETURN_MS.load(Ordering::Relaxed);
+        ret != 0 && ret >= self.at_ms
+    }
+
     /// Trace fields for everything that happened since this mark.
     pub fn since(&self) -> serde_json::Value {
         let ret = LAST_USER_RETURN_MS.load(Ordering::Relaxed);

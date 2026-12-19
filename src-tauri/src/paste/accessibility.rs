@@ -632,6 +632,53 @@ pub fn select_focused_range(_start: usize, _len: usize) -> Result<(), &'static s
     Err("unsupported")
 }
 
+/// The focused field's selection as `(start, len)` in UTF-16 units, a caret
+/// when `len` is 0. `None` when nothing has focus or the field does not say.
+///
+/// Read only. The suffix repair types at the caret, so it has to know the
+/// caret sits right after what landed; moving it there itself would undo a
+/// click the user made, which no read can rule out.
+#[cfg(target_os = "macos")]
+pub fn focused_selection() -> Option<(usize, usize)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct CFRange {
+        location: i64,
+        length: i64,
+    }
+
+    unsafe {
+        let system_wide = AXUIElementCreateSystemWide();
+        if system_wide.is_null() {
+            return None;
+        }
+        let focused_attr = CFString::new("AXFocusedUIElement");
+        let mut focused: CFTypeRef = std::ptr::null_mut();
+        let err = AXUIElementCopyAttributeValue(system_wide, focused_attr.as_concrete_TypeRef(), &mut focused);
+        CFRelease(system_wide as CFTypeRef);
+        if err != AX_ERROR_SUCCESS || focused.is_null() {
+            return None;
+        }
+        let attr = CFString::new("AXSelectedTextRange");
+        let mut back: CFTypeRef = std::ptr::null_mut();
+        let read_err = AXUIElementCopyAttributeValue(focused as AXUIElementRef, attr.as_concrete_TypeRef(), &mut back);
+        CFRelease(focused);
+        if back.is_null() {
+            return None;
+        }
+        let mut got = CFRange::default();
+        let ok = read_err == AX_ERROR_SUCCESS
+            && AXValueGetValue(back, K_AX_VALUE_TYPE_CF_RANGE, &mut got as *mut _ as *mut c_void);
+        CFRelease(back);
+        (ok && got.location >= 0 && got.length >= 0).then_some((got.location as usize, got.length as usize))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn focused_selection() -> Option<(usize, usize)> {
+    None
+}
+
 /// No equivalent read exists on Windows, so every paste there is unverified
 /// and the trace says so rather than reporting a false negative.
 #[cfg(not(target_os = "macos"))]
