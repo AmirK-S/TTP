@@ -162,6 +162,10 @@ KNOWN_STAGES = {
     # (recovered: trace_id, chars, age_s, to; exit: reason).
     "paste.repair", "ui.recording.too_short", "recording.too_short",
     "ui.recording.process_failed", "dictation.recovered", "app.exit",
+    # 2026-12: the microphone driven from Rust (capture_driver.rs) and the
+    # fallback when a device refuses its own default configuration.
+    "capture.start_slow", "capture.aborted", "capture.driver_lost",
+    "capture.config_refused", "capture.config_fallback",
     # `audio.rms` below has no emitter left in the source and is kept on
     # purpose: it is the pre-`audio.signal` schema generation, 52 dictations
     # of it are in the corpus, and dropping it would list a stage the app once
