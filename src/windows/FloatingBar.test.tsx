@@ -8,7 +8,7 @@
 // same as honouring it; this checks it actually reacts.
 
 import { act, renderHook } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { usePrefersReducedMotion } from './FloatingBar';
 
 /** A MediaQueryList stub whose value we can change from the test. */
@@ -291,5 +291,78 @@ describeSuite('the pill at the end of a dictation', () => {
     emitBus('recording-state-changed', 'Processing');
     emitBus('recording-state-changed', 'Recording');
     expectFrame(screen.queryByText('pastes when you let go')).toBeNull();
+  });
+});
+
+/* The audio-level subscription. It used to be torn down and re-created on every
+   recording change; that cleanup raced Tauri's unlisten and threw
+   "listeners[eventId].handlerId" rejections (4 in the trace). It must now be
+   made once and released once. */
+describe('FloatingBar audio-level subscription', () => {
+  let recordingState = 'Idle';
+  const unlistenSpies: Array<ReturnType<typeof vi.fn>> = [];
+  const listenCalls: string[] = [];
+
+  beforeEach(() => {
+    vi.resetModules();
+    recordingState = 'Idle';
+    unlistenSpies.length = 0;
+    listenCalls.length = 0;
+    vi.doMock('@tauri-apps/api/event', () => ({
+      listen: vi.fn((event: string) => {
+        listenCalls.push(event);
+        const un = vi.fn();
+        unlistenSpies.push(un);
+        return Promise.resolve(un);
+      }),
+    }));
+    vi.doMock('@tauri-apps/api/window', () => ({
+      getCurrentWindow: () => ({ hide: () => Promise.resolve() }),
+    }));
+    vi.doMock('react-i18next', () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
+    vi.doMock('../lib/safeInvoke', () => ({ safeInvoke: () => Promise.resolve(false) }));
+    vi.doMock('../hooks/useRecordingState', () => ({ useRecordingState: () => recordingState }));
+    vi.doMock('../hooks/useRecordingMode', () => ({ useRecordingMode: () => 'hold' }));
+    vi.doMock('../hooks/useTrigger', () => ({ useTrigger: () => ({ label: 'Fn' }) }));
+    vi.doMock('../hooks/usePasteCompletion', () => ({ usePasteCompletion: () => null }));
+    vi.doMock('../hooks/useTranscription', () => ({
+      useTranscription: () => ({ stage: 'idle', message: '', params: {}, isProcessing: false }),
+    }));
+    vi.stubGlobal('localStorage', { getItem: () => 'true', setItem: () => {} });
+    installMatchMedia(false);
+  });
+
+  afterEach(() => {
+    vi.doUnmock('@tauri-apps/api/event');
+    vi.doUnmock('@tauri-apps/api/window');
+    vi.doUnmock('react-i18next');
+    vi.doUnmock('../lib/safeInvoke');
+    vi.doUnmock('../hooks/useRecordingState');
+    vi.doUnmock('../hooks/useRecordingMode');
+    vi.doUnmock('../hooks/useTrigger');
+    vi.doUnmock('../hooks/usePasteCompletion');
+    vi.doUnmock('../hooks/useTranscription');
+    vi.unstubAllGlobals();
+  });
+
+  it('subscribes once, survives recording toggles, and unlistens once on unmount', async () => {
+    const { render, act: rtlAct } = await import('@testing-library/react');
+    const { FloatingBar } = await import('./FloatingBar');
+
+    const view = render(<FloatingBar />);
+    await rtlAct(async () => {});
+    expect(listenCalls.filter((e) => e === 'audio-level')).toHaveLength(1);
+
+    for (const next of ['Recording', 'Idle', 'Recording', 'Processing']) {
+      recordingState = next;
+      view.rerender(<FloatingBar />);
+      await rtlAct(async () => {});
+    }
+    expect(listenCalls.filter((e) => e === 'audio-level')).toHaveLength(1);
+    const idx = listenCalls.indexOf('audio-level');
+    expect(unlistenSpies[idx]).not.toHaveBeenCalled();
+
+    view.unmount();
+    expect(unlistenSpies[idx]).toHaveBeenCalledTimes(1);
   });
 });

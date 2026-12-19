@@ -16,7 +16,6 @@
 // it.
 
 import { useEffect, useRef, useState } from 'react';
-import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, CheckCheck, History } from 'lucide-react';
@@ -27,6 +26,7 @@ import { useRecordingMode } from '../hooks/useRecordingMode';
 import { useTranscription } from '../hooks/useTranscription';
 import { usePasteCompletion } from '../hooks/usePasteCompletion';
 import { useTrigger } from '../hooks/useTrigger';
+import { useTauriEvent } from '../hooks/useTauriEvent';
 import { TutorialPill } from '../components/TutorialPill';
 import { DarkPill } from '../components/ui';
 import { treatmentFor, type OutcomeMark } from '../lib/pasteOutcome';
@@ -122,10 +122,7 @@ export function FloatingBar() {
   useEffect(() => {
     if (!isRecording) setDeadInput(false);
   }, [isRecording]);
-  useEffect(() => {
-    const un = listen('audio-dead-input', () => setDeadInput(true));
-    return () => { un.then((f) => f()); };
-  }, []);
+  useTauriEvent('audio-dead-input', () => setDeadInput(true));
 
   /* The previous dictation, waiting for this recording's key to come up. -----
      Rust holds a finished text back while the hotkey is physically down —
@@ -137,10 +134,7 @@ export function FloatingBar() {
   useEffect(() => {
     if (!isRecording) setPasteWaiting(false);
   }, [isRecording]);
-  useEffect(() => {
-    const un = listen<boolean>('paste-waiting', (event) => setPasteWaiting(event.payload === true));
-    return () => { un.then((f) => f()); };
-  }, []);
+  useTauriEvent<boolean>('paste-waiting', (event) => setPasteWaiting(event.payload === true));
 
   /* Elapsed timer during recording. Reset on each recording start. ----------- */
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -204,6 +198,13 @@ export function FloatingBar() {
   const levelRef = useRef(0);
   const rafRef = useRef(0);
 
+  /* One subscription for the life of the window. It used to be torn down and
+     re-created on every recording change, and that cleanup raced Tauri's own
+     unlisten ("listeners[eventId].handlerId" rejections in the trace). */
+  useTauriEvent<number>('audio-level', (event) => {
+    levelRef.current = event.payload;
+  });
+
   useEffect(() => {
     if (!isRecording) {
       cancelAnimationFrame(rafRef.current);
@@ -227,10 +228,6 @@ export function FloatingBar() {
       });
       return;
     }
-
-    const unlistenPromise = listen<number>('audio-level', (event) => {
-      levelRef.current = event.payload;
-    });
 
     function animate() {
       const level = levelRef.current;
@@ -256,7 +253,6 @@ export function FloatingBar() {
     rafRef.current = requestAnimationFrame(animate);
     return () => {
       cancelAnimationFrame(rafRef.current);
-      unlistenPromise.then((fn) => fn());
     };
   }, [isRecording, prefersReducedMotion]);
 

@@ -100,10 +100,21 @@ export default function Onboarding() {
 
   useEffect(() => {
     try {
-      const unlisten = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-        if (focused) refreshAll();
-      });
-      return () => { unlisten.then(fn => fn()); };
+      let mounted = true;
+      let unlisten: (() => void) | null = null;
+      getCurrentWindow()
+        .onFocusChanged(({ payload: focused }) => {
+          if (mounted && focused) refreshAll();
+        })
+        .then((fn) => {
+          if (mounted) unlisten = fn;
+          else fn();
+        })
+        .catch(() => {});
+      return () => {
+        mounted = false;
+        unlisten?.();
+      };
     } catch {
       return undefined;
     }
