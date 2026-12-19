@@ -431,6 +431,22 @@ class TestSpecificShapes(unittest.TestCase):
         _, findings = _analyse_text(raw)
         self.assertNotIn("capture-handoff-missing", fired(findings))
 
+    def test_a_tap_discarded_by_the_driver_is_not_a_lost_recording(self):
+        # 2026-12-19, first build with capture_driver: too_short is written
+        # on the release, inside the capture, not before or after it.
+        raw = (
+            '[2026-12-19 06:14:41.932] [········]          capture.start '
+            '{"device":"MacBook Air Microphone","rate":48000}\n'
+            '[2026-12-19 06:14:41.953] [········]          '
+            'recording.too_short {"ms":138}\n'
+            '[2026-12-19 06:14:42.409] [········]          capture.stop '
+            '{"device":"MacBook Air Microphone","samples":0}\n'
+            '[2026-12-19 06:14:45.303] [········]          capture.start '
+            '{"device":"MacBook Air Microphone","rate":48000}\n'
+        )
+        _, findings = _analyse_text(raw)
+        self.assertNotIn("capture-handoff-missing", fired(findings))
+
     DEATH = (
         '[2026-12-07 16:00:14.008] [0009-9b68] + 5000ms whisper.response '
         '{"chars":3148}\n'

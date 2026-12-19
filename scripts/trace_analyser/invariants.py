@@ -749,6 +749,13 @@ def check_capture_handoff(corpus: Corpus):
                 and 0 <= (open_start.ts - last_short.ts).total_seconds()
                 <= HANDOFF_SHORT_LEAD_SECS):
             continue
+        # Since 2026-12 `capture_driver` writes `recording.too_short` on the
+        # release, between this capture's start and its stop. Same verdict:
+        # the guard discarded it on purpose.
+        if (last_short is not None and open_start is not None
+                and _same_proc(last_short, e)
+                and open_start.ts <= last_short.ts <= e.ts):
+            continue
         sev = WARN if trivial else ERROR
         held_s = f"{held:.2f}s" if held is not None else "unknown"
         for f in corpus.events[i + 1:]:
