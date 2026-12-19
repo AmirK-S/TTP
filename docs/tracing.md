@@ -207,6 +207,8 @@ anything from a missing launch line.
 | `history.saved`, `usage.recorded`, `files.cleaned` | Post-paste bookkeeping. All trivial and synchronous — a large jump between any two of these means the process stalled, not that the step is slow. |
 | `usage.polish_recorded` | The polish usage record was written, **and it was written off the critical path**. That is what the line is for: it is emitted from a `spawn_blocking`, so its timestamp lands *after* `paste.result` on the same dictation. A timestamp that lands before it means the move back onto the path has been undone. `ms` is what the write cost, keychain included. |
 | `files.swept` | **Stale audio was deleted from disk.** One line per directory (`dir`: `audio_backups` or `recordings`), removing every `.wav` last modified more than 24 hours ago: `count`, `bytes`, and `oldest_age_h`. `trigger:"launch"` always writes both lines, `count:0` included, so a session shows that the sweep ran. `trigger:"hourly"` writes only when something was removed. Before this, the only sweep ran at launch and never looked in `recordings/`, where every exit before `files.cleaned` leaves its working WAV. |
+| `dictation.recovered` | **A dictation the previous process never finished was handed back at launch.** Its text had been on disk since Whisper answered; see "When the process dies mid-dictation". `trace_id` is the dead dictation's id, so `grep <id>` joins its own lines and this one. `chars` is the length of what was handed back (the text about to be pasted when the dictation got that far, Whisper's otherwise), `age_s` the seconds since Whisper answered, `to` is `history`, or `clipboard` when history is off or refused the entry. Never the text. A WARN in `ttp.log` says the same. |
+| `pending.expired` | A pending file older than seven days was deleted unread at launch: `trace_id`, `age_s`. Recovery runs at every launch, so a file this old could not be delivered launch after launch, or the clock jumped. |
 | `cosmetics.state` | **Once per launch: is the Companion (sound packs, the pill's face) unlocked here, and why.** `unlocked`, and `via`: `licence`, `env` (the `TTP_COSMETICS` override maintainer builds carry) or `none`. `licence_status` is the cached licence's raw status (`active`, `expired`, …) or `null` when none was ever activated, so a lapsed licence and "never bought one" do not look alike. `legacy_trial:true` means this install once started the 4-day trial that was removed on 2026-09-11; with `unlocked:false` it explains a supporter-less user whose sounds and face went away. Written off the main thread, because both files it reads are signed and verifying them reads the keychain. |
 | `tray.copy_last` | The user picked **Copy last transcription** from the menu-bar icon. `ok:true` carries `chars` and `age_s`, the age of the copied entry in seconds; never the text. `ok:false` carries `reason`: `history_empty` (nothing to copy, which includes history being turned off) or `clipboard_write_failed` with `error`. The entry is the newest one in history, so a dictation that was dropped before `history.saved` cannot be what gets copied. |
 | `settings.snapshot` | The configuration this dictation ran under: polish, transcription language, VAD, hands-free, history, diagnostics, companion face. A dictation is a function of its settings and now says which ones. |
@@ -404,6 +406,27 @@ drops after Whisper: `glossary_ghost`, `prompt_introducer_leak` and
 clipboard nor history: the file is then its only copy. A dictation that ends
 in `no_speech` or earlier never had text, so never had a file.
 
+At launch, before the hotkey is armed, every file left in `pending/` belongs
+to a process that is gone. With history on, each text becomes a history entry,
+oldest first. With history off, or for a text history refused, the texts go to
+the clipboard together, oldest first, separated by a blank line. Either way a
+notification says where the words went, the file is deleted once they got
+there, and `dictation.recovered` is written. A file that cannot be read is
+reported (`degraded {"site":"pending.corrupt"}`) and kept; a file older than
+seven days is deleted unread (`pending.expired`). Leftover `.tmp` files, from
+a write the process died in, are removed. The entry's history timestamp is the
+time of recovery, so it sits at the top of History and is what the menu bar's
+**Copy last transcription** copies.
+
+So a dictation with a `whisper.response` and no `dictation.finish`, in a
+process that died, should be followed, after the next `app.launched`, by a
+`dictation.recovered` carrying its id. If not, look for `pending.write`.
+
+**Privacy.** The pending file holds the dictated text in clear, the same
+exposure as `history.json`, and on macOS it is readable by its owner only. It
+respects the history setting by living only until the dictation finishes:
+with history off, nothing stays on disk after a dictation that ended normally.
+
 ## `degraded` — the failures that were swallowed
 
 Seven defects in this app stayed invisible for weeks because every layer
@@ -434,6 +457,8 @@ grep ' degraded ' ttp-trace.log
 | `capture.reclaim` | The Idle backstop could not close an orphaned capture: either `STATE`'s lock was poisoned, or the arbiter and `STATE` disagreed about whether a capture was live. **This one is not benign.** The whole 11-hour-microphone guarantee rests on those two agreeing, so a line here means the guarantee is unverified for that cycle. `check_trace.py` reports it as `capture-arbiter-left-live`. |
 | `pending.write` | The safety copy of a dictation's text could not be written; `step` is `dir`, `create`, `write`, `fsync`, `rename` or `serialize`. The dictation carries on. If the process then dies before it finishes, its words are lost, as every dictation's were before 2026-12. |
 | `pending.delete` | The safety copy of a finished or dropped dictation could not be deleted. The next launch will hand that text back although the dictation did finish. |
+| `pending.corrupt` | At launch, a pending file could not be read or parsed (`file`, `error`). **It is kept** (`kept:true`) so a person can open it, and reported again at every launch until someone does. |
+| `pending.recover` | At launch, a recovered text did not reach its destination: `trace_id`, `step`, `error`. `step:"history"` falls back to the clipboard, `step:"clipboard"` keeps the file for the next launch, `step:"delete"` means the text was delivered and will be delivered again, `step:"dir"` means the app data directory was unavailable and nothing was scanned. |
 
 A `degraded` line is not an error. It is the sentence "we carried on without
 this", written down.
@@ -490,6 +515,9 @@ grep app.launched ttp-trace.log
 
 # The app dying of a panic, with the thread that took it down
 grep app.panic ttp-trace.log
+
+# Dictations handed back at launch after the app died mid-dictation
+grep dictation.recovered ttp-trace.log
 ```
 
 ## When a dictation takes minutes

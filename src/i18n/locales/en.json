@@ -93,7 +93,9 @@
     "addToAccessibility": "Add TTP to Accessibility in Settings, then paste with Cmd+V",
     "textCopied": "Text copied. Paste with Cmd+V.",
     "accessibilityRegrantTitle": "TTP · Re-grant Accessibility",
-    "accessibilityRegrantBody": "After update: open System Settings → Accessibility, remove TTP (−), then re-add it (+) and select TTP."
+    "accessibilityRegrantBody": "After update: open System Settings → Accessibility, remove TTP (−), then re-add it (+) and select TTP.",
+    "dictationRecoveredHistory": "TTP closed before a dictation finished. Your text is in History.",
+    "dictationRecoveredClipboard": "TTP closed before a dictation finished. Your text is on the clipboard: paste it with Cmd+V."
   },
   "dialog": {
     "clearDictionary": {

@@ -1206,6 +1206,10 @@ pub fn run() {
             // audio_backups/ and recordings/: now, and then every hour, because
             // a tray app that runs for weeks never reaches its next launch.
             transcription::backup::sweep_stale_audio(app.handle(), "launch");
+            // Give back the words of any dictation the previous process did
+            // not finish. Before the hotkey is armed below, so every file it
+            // finds belongs to a process that is gone.
+            transcription::pending::recover_at_launch(app.handle());
             {
                 let handle = app.handle().clone();
                 let spawned = std::thread::Builder::new()

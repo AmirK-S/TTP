@@ -12,7 +12,9 @@
 // So the pipeline writes `pending/<trace-id>.json` under the app data dir as
 // soon as Whisper has answered, rewrites it once the text to paste is known,
 // and deletes it when the dictation finishes or is dropped on purpose. A file
-// still there at the next launch belongs to a dictation that never finished.
+// still there at the next launch belongs to a dictation that never finished:
+// `recover_at_launch` hands its text to history (with history off, to the
+// clipboard, with a notification) and deletes it.
 //
 // The file holds dictated text in clear, the same exposure as `history.json`.
 // With history off it lives only as long as the dictation does.
@@ -20,10 +22,15 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
+
+/// A pending file older than this is deleted unread at launch. Recovery runs
+/// at every launch, so a file only gets this old when it could not be
+/// delivered launch after launch, or when the clock jumped.
+pub const PENDING_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Suffix of the temp file a write goes through before its rename.
 const TMP_SUFFIX: &str = ".tmp";
@@ -43,6 +50,23 @@ pub struct PendingDictation {
     /// Bundle id of the frontmost app when Whisper answered, if known.
     #[serde(default)]
     pub app: Option<String>,
+}
+
+impl PendingDictation {
+    /// What recovery hands back: the finished text when the dictation got
+    /// that far, Whisper's otherwise.
+    pub fn text(&self) -> &str {
+        self.final_text.as_deref().unwrap_or(&self.raw_text)
+    }
+
+    /// The unpolished text history keeps beside the finished one, as the
+    /// pipeline does when polish ran. Only when the two differ.
+    fn raw_for_history(&self) -> Option<&str> {
+        match &self.final_text {
+            Some(f) if f != &self.raw_text => Some(&self.raw_text),
+            _ => None,
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -280,6 +304,313 @@ impl PendingFile {
     }
 }
 
+// ── Launch recovery ─────────────────────────────────────────────────────
+
+/// What the launch scan found in one `.json` file.
+#[derive(Debug)]
+pub enum Found {
+    Recoverable { path: PathBuf, record: PendingDictation, age_s: u64 },
+    Expired { path: PathBuf, trace_id: String, age_s: u64 },
+    Corrupt { path: PathBuf, error: String },
+}
+
+/// Read every `.json` in `dir`. A missing directory is an empty scan.
+pub fn scan(dir: &Path, now_ms: i64, max_age: Duration) -> Vec<Found> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") || !path.is_file() {
+            continue;
+        }
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| {
+                serde_json::from_str::<PendingDictation>(&raw).map_err(|e| e.to_string())
+            })
+            .and_then(|record| {
+                // Only non-empty text is ever written, so an empty one is
+                // not a dictation.
+                if record.text().trim().is_empty() {
+                    Err("no text".to_string())
+                } else {
+                    Ok(record)
+                }
+            });
+        found.push(match parsed {
+            Err(error) => Found::Corrupt { path, error },
+            Ok(record) => {
+                let age_s = (now_ms.saturating_sub(record.created_ms)).max(0) as u64 / 1000;
+                if age_s > max_age.as_secs() {
+                    Found::Expired { path, trace_id: record.trace_id, age_s }
+                } else {
+                    Found::Recoverable { path, record, age_s }
+                }
+            }
+        });
+    }
+    found
+}
+
+/// Where a recovered text went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    History,
+    Clipboard,
+}
+
+impl Destination {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Destination::History => "history",
+            Destination::Clipboard => "clipboard",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Recovered {
+    pub trace_id: String,
+    pub chars: usize,
+    pub age_s: u64,
+    pub to: Destination,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub trace_id: String,
+    /// `history`, `clipboard` or `delete`.
+    pub step: &'static str,
+    pub error: String,
+}
+
+#[derive(Debug, Default)]
+pub struct RecoveryReport {
+    pub recovered: Vec<Recovered>,
+    /// Trace id and age in seconds of each file deleted unread.
+    pub expired: Vec<(String, u64)>,
+    /// File name and error of each file that could not be read. Kept on disk.
+    pub corrupt: Vec<(String, String)>,
+    pub failed: Vec<Failure>,
+}
+
+/// Hand every pending file in `dir` back to the user, then delete it.
+///
+/// With history on, each text becomes a history entry, oldest first so the
+/// history keeps the order they were spoken in. With history off, or for any
+/// text history refused, the texts go to the clipboard together, oldest first,
+/// separated by a blank line: the clipboard holds one thing, and none may be
+/// lost. A file is deleted only once its text has been delivered; a text that
+/// could not be delivered stays on disk for the next launch.
+///
+/// Expired files are deleted unread. Corrupt ones are reported and kept, so a
+/// person can still open them. Temp files left by a write the process died in
+/// are removed: the complete version, if there is one, is the `.json`.
+pub fn recover(
+    dir: &Path,
+    now_ms: i64,
+    max_age: Duration,
+    history_enabled: bool,
+    mut to_history: impl FnMut(&PendingDictation) -> Result<(), String>,
+    to_clipboard: impl FnOnce(&str) -> Result<(), String>,
+) -> RecoveryReport {
+    let mut report = RecoveryReport::default();
+    remove_temp_files(dir);
+
+    let mut recoverable = Vec::new();
+    for found in scan(dir, now_ms, max_age) {
+        match found {
+            Found::Corrupt { path, error } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                report.corrupt.push((name, error));
+            }
+            Found::Expired { path, trace_id, age_s } => match std::fs::remove_file(&path) {
+                Ok(()) => report.expired.push((trace_id, age_s)),
+                Err(e) => report.failed.push(Failure {
+                    trace_id,
+                    step: "delete",
+                    error: e.to_string(),
+                }),
+            },
+            Found::Recoverable { path, record, age_s } => recoverable.push((path, record, age_s)),
+        }
+    }
+    recoverable.sort_by_key(|(_, record, _)| record.created_ms);
+
+    let mut for_clipboard = Vec::new();
+    for (path, record, age_s) in recoverable {
+        if history_enabled {
+            match to_history(&record) {
+                Ok(()) => {
+                    let done = delivered(&path, &record, age_s, Destination::History, &mut report.failed);
+                    report.recovered.push(done);
+                    continue;
+                }
+                Err(error) => report.failed.push(Failure {
+                    trace_id: record.trace_id.clone(),
+                    step: "history",
+                    error,
+                }),
+            }
+        }
+        for_clipboard.push((path, record, age_s));
+    }
+
+    if !for_clipboard.is_empty() {
+        let joined = for_clipboard
+            .iter()
+            .map(|(_, record, _)| record.text())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        match to_clipboard(&joined) {
+            Ok(()) => {
+                for (path, record, age_s) in &for_clipboard {
+                    let done = delivered(path, record, *age_s, Destination::Clipboard, &mut report.failed);
+                    report.recovered.push(done);
+                }
+            }
+            Err(error) => {
+                for (_, record, _) in &for_clipboard {
+                    report.failed.push(Failure {
+                        trace_id: record.trace_id.clone(),
+                        step: "clipboard",
+                        error: error.clone(),
+                    });
+                }
+            }
+        }
+    }
+    report
+}
+
+/// The text reached its destination: delete its file. A failed delete is
+/// reported, and the next launch delivers the text a second time.
+fn delivered(
+    path: &Path,
+    record: &PendingDictation,
+    age_s: u64,
+    to: Destination,
+    failed: &mut Vec<Failure>,
+) -> Recovered {
+    if let Err(e) = std::fs::remove_file(path) {
+        failed.push(Failure {
+            trace_id: record.trace_id.clone(),
+            step: "delete",
+            error: e.to_string(),
+        });
+    }
+    Recovered {
+        trace_id: record.trace_id.clone(),
+        chars: record.text().chars().count(),
+        age_s,
+        to,
+    }
+}
+
+fn remove_temp_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_temp = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(&format!(".json{}", TMP_SUFFIX)));
+        if is_temp && path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// At launch, before any dictation can start: give back every dictation a
+/// previous process did not finish, and trace what happened to each file.
+///
+/// Synchronous on purpose. It runs before the hotkey is armed, so no file it
+/// reads can belong to a dictation of this process.
+pub fn recover_at_launch(app: &AppHandle) {
+    let dir = match pending_dir(app) {
+        Ok(d) => d,
+        Err(e) => {
+            crate::trace::degraded("pending.recover", serde_json::json!({ "step": "dir", "error": e }));
+            return;
+        }
+    };
+    let history_enabled = crate::settings::get_settings().history_enabled;
+    let report = recover(
+        &dir,
+        now_ms(),
+        PENDING_MAX_AGE,
+        history_enabled,
+        |record| crate::history::add_history_entry(record.text(), record.raw_for_history()),
+        |text| {
+            use tauri_plugin_clipboard_manager::ClipboardExt;
+            app.clipboard().write_text(text).map_err(|e| e.to_string())
+        },
+    );
+
+    for r in &report.recovered {
+        crate::trace::event(
+            "dictation.recovered",
+            serde_json::json!({
+                "trace_id": r.trace_id,
+                "chars": r.chars,
+                "age_s": r.age_s,
+                "to": r.to.as_str(),
+            }),
+        );
+        // `ttp.log` is the file a user attaches to a bug report.
+        crate::logging::log_warn(&format!(
+            "[Dictation {}] did not finish before the app closed; its {} characters were recovered to {}",
+            r.trace_id,
+            r.chars,
+            r.to.as_str()
+        ));
+    }
+    for (trace_id, age_s) in &report.expired {
+        crate::trace::event(
+            "pending.expired",
+            serde_json::json!({ "trace_id": trace_id, "age_s": age_s }),
+        );
+    }
+    for (file, error) in &report.corrupt {
+        crate::trace::degraded(
+            "pending.corrupt",
+            serde_json::json!({ "file": file, "error": error, "kept": true }),
+        );
+    }
+    for f in &report.failed {
+        crate::trace::degraded(
+            "pending.recover",
+            serde_json::json!({ "trace_id": f.trace_id, "step": f.step, "error": f.error }),
+        );
+    }
+
+    // Say where the words went: the user saw the app vanish mid-dictation and
+    // has no reason to look in History or paste.
+    let body_key = if report.recovered.iter().any(|r| r.to == Destination::Clipboard) {
+        Some("notification.dictationRecoveredClipboard")
+    } else if !report.recovered.is_empty() {
+        Some("notification.dictationRecoveredHistory")
+    } else {
+        None
+    };
+    if let Some(key) = body_key {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app
+            .notification()
+            .builder()
+            .title(crate::i18n::tr("notification.appName"))
+            .body(crate::i18n::tr(key))
+            .show();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +641,153 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    /// Recovery with closures that never fail, keeping what each received.
+    fn recover_into(
+        dir: &Path,
+        history_enabled: bool,
+    ) -> (RecoveryReport, Vec<(String, Option<String>)>, Option<String>) {
+        let mut history = Vec::new();
+        let mut clipboard = None;
+        let report = recover(
+            dir,
+            now_ms(),
+            PENDING_MAX_AGE,
+            history_enabled,
+            |r| {
+                history.push((r.text().to_string(), r.raw_for_history().map(str::to_string)));
+                Ok(())
+            },
+            |text| {
+                clipboard = Some(text.to_string());
+                Ok(())
+            },
+        );
+        (report, history, clipboard)
+    }
+
+    #[test]
+    fn a_written_dictation_is_recovered_to_history_and_deleted() {
+        let dir = test_dir("history");
+        let r = record("0009-9b68", now_ms() - 6_000, "trois mille caractères");
+        write_atomic(&dir, &r).unwrap();
+        assert_eq!(names(&dir), vec!["0009-9b68.json"]);
+
+        let (report, history, clipboard) = recover_into(&dir, true);
+        assert_eq!(history, vec![("trois mille caractères".to_string(), None)]);
+        assert_eq!(clipboard, None);
+        assert_eq!(report.recovered.len(), 1);
+        let got = &report.recovered[0];
+        assert_eq!(got.trace_id, "0009-9b68");
+        assert_eq!(got.chars, "trois mille caractères".chars().count());
+        assert_eq!(got.to, Destination::History);
+        assert!((5..=7).contains(&got.age_s), "age_s was {}", got.age_s);
+        assert!(report.failed.is_empty() && report.corrupt.is_empty());
+        assert!(names(&dir).is_empty(), "a recovered file is deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_finished_text_wins_and_history_keeps_the_raw_beside_it() {
+        let dir = test_dir("final");
+        let pending = PendingFile::new(dir.clone(), record("0001-aaaa", now_ms(), "euh bonjour"));
+        let v = pending.set_final_text("Bonjour.");
+        assert_eq!(pending.write_version(v).unwrap(), WriteOutcome::Written);
+
+        let (_, history, _) = recover_into(&dir, true);
+        assert_eq!(history, vec![("Bonjour.".to_string(), Some("euh bonjour".to_string()))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_history_off_every_text_goes_to_the_clipboard_oldest_first() {
+        let dir = test_dir("clipboard");
+        write_atomic(&dir, &record("0002-bbbb", now_ms() - 1_000, "second")).unwrap();
+        write_atomic(&dir, &record("0001-aaaa", now_ms() - 60_000, "first")).unwrap();
+
+        let (report, history, clipboard) = recover_into(&dir, false);
+        assert!(history.is_empty(), "history is off");
+        assert_eq!(clipboard.as_deref(), Some("first\n\nsecond"));
+        let ids: Vec<_> = report.recovered.iter().map(|r| (r.trace_id.as_str(), r.to)).collect();
+        assert_eq!(
+            ids,
+            vec![("0001-aaaa", Destination::Clipboard), ("0002-bbbb", Destination::Clipboard)]
+        );
+        assert!(names(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_text_history_refuses_goes_to_the_clipboard_instead() {
+        let dir = test_dir("history_fails");
+        write_atomic(&dir, &record("0001-aaaa", now_ms(), "keep me")).unwrap();
+        let mut clipboard = None;
+        let report = recover(
+            &dir,
+            now_ms(),
+            PENDING_MAX_AGE,
+            true,
+            |_| Err("disk full".to_string()),
+            |text| {
+                clipboard = Some(text.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(clipboard.as_deref(), Some("keep me"));
+        assert_eq!(report.recovered[0].to, Destination::Clipboard);
+        assert_eq!(report.failed[0].step, "history");
+        assert!(names(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_text_nobody_took_stays_on_disk() {
+        let dir = test_dir("undelivered");
+        write_atomic(&dir, &record("0001-aaaa", now_ms(), "keep me")).unwrap();
+        let report = recover(
+            &dir,
+            now_ms(),
+            PENDING_MAX_AGE,
+            false,
+            |_| unreachable!("history is off"),
+            |_| Err("pasteboard unavailable".to_string()),
+        );
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.failed[0].step, "clipboard");
+        assert_eq!(names(&dir), vec!["0001-aaaa.json"], "kept for the next launch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_file_is_skipped_and_kept() {
+        let dir = test_dir("corrupt");
+        std::fs::write(dir.join("0003-cccc.json"), b"{\"trace_id\":\"0003-cc").unwrap();
+        std::fs::write(dir.join("0004-dddd.json"), br#"{"trace_id":"0004-dddd","created_ms":1,"raw_text":"  "}"#).unwrap();
+        write_atomic(&dir, &record("0001-aaaa", now_ms(), "fine")).unwrap();
+
+        let (report, history, _) = recover_into(&dir, true);
+        assert_eq!(history.len(), 1, "the good file is still recovered");
+        let mut corrupt: Vec<_> = report.corrupt.iter().map(|(n, _)| n.as_str()).collect();
+        corrupt.sort();
+        assert_eq!(corrupt, vec!["0003-cccc.json", "0004-dddd.json"]);
+        assert_eq!(names(&dir), vec!["0003-cccc.json", "0004-dddd.json"], "corrupt files are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_older_than_a_week_is_purged_unread() {
+        let dir = test_dir("expired");
+        let eight_days_ms = 8 * 24 * 60 * 60 * 1000;
+        write_atomic(&dir, &record("0001-aaaa", now_ms() - eight_days_ms, "stale")).unwrap();
+
+        let (report, history, clipboard) = recover_into(&dir, true);
+        assert!(history.is_empty() && clipboard.is_none());
+        assert_eq!(report.expired.len(), 1);
+        assert_eq!(report.expired[0].0, "0001-aaaa");
+        assert!(report.expired[0].1 >= 8 * 24 * 60 * 60);
+        assert!(names(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -363,6 +841,24 @@ mod tests {
         write_atomic(&dir, &again).unwrap();
         assert_eq!(names(&dir), vec!["0001-aaaa.json"], "only the final file, no .tmp");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_temp_file_left_by_a_dead_write_is_removed_at_launch() {
+        let dir = test_dir("leftover");
+        std::fs::write(dir.join("0001-aaaa.json.tmp"), b"{\"trace_id\":").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"not ours").unwrap();
+        let (report, _, _) = recover_into(&dir, true);
+        assert!(report.corrupt.is_empty(), "a temp file is not a pending file");
+        assert_eq!(names(&dir), vec!["notes.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_directory_recovers_nothing() {
+        let missing = std::env::temp_dir().join("ttp_pending_does_not_exist_7c1e");
+        let (report, history, clipboard) = recover_into(&missing, true);
+        assert!(report.recovered.is_empty() && history.is_empty() && clipboard.is_none());
     }
 
     #[test]
