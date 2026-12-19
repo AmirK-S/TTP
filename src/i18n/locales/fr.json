@@ -35,7 +35,6 @@
     "clipboard_write_failed": "Échec de l'écriture dans le presse-papiers",
     "enable_accessibility": "Active l'Accessibilité pour le collage automatique",
     "paste_failed": "Collage impossible. Le texte est dans ton presse-papiers — Cmd+V.",
-    "rate_limit_exceeded": "Doucement. Attends quelques secondes et réessaie.",
     "api_timeout": "Groq n'a pas répondu à temps. Wi-Fi capricieux ?",
     "api_network": "Erreur réseau : {{error}}",
     "api_invalid_key": "Clé API invalide",

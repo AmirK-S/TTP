@@ -17,20 +17,12 @@ use crate::paste::{probe_accessibility, reset_accessibility_tcc};
 // Pill stays visible - no hide needed
 use crate::settings::get_settings;
 use crate::state::{AppState, RecordingState};
-use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
-use std::num::NonZeroU32;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::time::Duration;
 use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::time::sleep;
-
-/// Global rate limiter for `process_audio`: 20 transcriptions per 60s (sliding window via GCRA).
-/// Sized to never trip a power user transcribing rapidly while still capping a runaway
-/// frontend loop in the seconds it would take to notice.
-static PROCESS_AUDIO_LIMITER: OnceLock<DefaultDirectRateLimiter> = OnceLock::new();
 
 /// Consecutive polish failures, reset by the first success.
 static POLISH_CONSECUTIVE_FAILURES: std::sync::atomic::AtomicU32 =
@@ -4735,15 +4727,16 @@ pub async fn process_audio(app: AppHandle, audio_path: String) -> Result<String,
         key.to_string()
     };
 
-    let limiter = PROCESS_AUDIO_LIMITER.get_or_init(|| {
-        RateLimiter::direct(Quota::per_minute(NonZeroU32::new(20).unwrap()))
-    });
-    if limiter.check().is_err() {
-        // Return the translation key rather than a finished string — the
-        // frontend resolves it via i18next so the toast/pill matches the
-        // user's selected language.
-        return Err(err_idle(&app, "error.rate_limit_exceeded"));
-    }
+    // No rate limit here, on purpose. Until December 2026 a `governor` GCRA
+    // limiter (20 per minute) sat at this point. Its clock, `quanta`, reads the
+    // raw `cntvct_el0` counter on Apple Silicon, which on an M5 under macOS 27
+    // does not follow system time across sleep (measured 84 h against 479 h of
+    // `mach_absolute_time`). The clock went backwards, the limiter's deadline
+    // stayed in the future, and from 2026-12-15 13:23 to 12-17 15:56 it
+    // rejected all fourteen dictations, the audio already spoken, until the
+    // app was relaunched. A limiter at this point can only ever throw speech
+    // away: every call needs a fresh WAV from `stop_recording` inside the
+    // recordings dir (checked below), which a runaway loop cannot produce.
 
     // SECURITY: confine `audio_path` to the app's recordings dir. Without this,
     // a compromised renderer (XSS via an i18n string, malicious webview content,
