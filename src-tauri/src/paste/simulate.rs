@@ -438,17 +438,42 @@ pub fn simulate_paste() -> Result<(), String> {
     Ok(())
 }
 
-/// Fault injection for the partial-landing repair, off unless
-/// `TTP_FAULT_GARBLE=<n>` is in the environment: the first `n` typing
-/// injections of the process land the way 0024-8368 did (2026-09-26), so the
-/// verifier and the repair can be exercised on a real build and a real
-/// target. Set it with `launchctl setenv` before launching; unset after.
+/// Which fault `fault_garble_this_injection` picked for this injection.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn fault_garble_this_injection() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    Scraps,
+    Prefix,
+}
+
+/// Fault injection for the partial-landing repair, off unless
+/// `TTP_FAULT_GARBLE` is in the environment, so the verifier and the repair
+/// can be exercised on a real build and a real target:
+///
+/// * `TTP_FAULT_GARBLE=<n>`: the first `n` typing injections of the process
+///   land the way 0024-8368 did (2026-09-26), scraps of every chunk.
+/// * `TTP_FAULT_GARBLE=prefix:<n>`: the first `n` keep their first two chunks
+///   and drop every one after, the way long dictations into the Claude
+///   composer landed in Oct–Dec 2026. Use a text over 32 characters. The
+///   repair's own typing is the next injection, so `prefix:1` exercises the
+///   suffix repair (`paste.repair {"outcome":"repaired_suffix"}`).
+///
+/// Set it with `launchctl setenv` before launching; unset after.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn fault_garble_this_injection() -> Fault {
     use std::sync::atomic::{AtomicU64, Ordering};
     static USED: AtomicU64 = AtomicU64::new(0);
-    let budget: u64 = std::env::var("TTP_FAULT_GARBLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-    budget > 0 && USED.fetch_add(1, Ordering::Relaxed) < budget
+    let setting = std::env::var("TTP_FAULT_GARBLE").unwrap_or_default();
+    let (fault, budget) = match setting.trim().strip_prefix("prefix:") {
+        Some(n) => (Fault::Prefix, n.trim().parse().unwrap_or(0u64)),
+        None => (Fault::Scraps, setting.trim().parse().unwrap_or(0u64)),
+    };
+    if budget > 0 && USED.fetch_add(1, Ordering::Relaxed) < budget {
+        fault
+    } else {
+        Fault::None
+    }
 }
 
 /// Type `text` directly into the focused application via synthetic keystrokes.
@@ -475,12 +500,17 @@ pub fn simulate_typing(text: &str) -> Result<(), String> {
 
         super::input_marks::note_injection();
         let chunks = mac::injection_chunks(text, mac::chunk_budget());
-        let garble = fault_garble_this_injection();
+        let fault = fault_garble_this_injection();
         let last = chunks.len().saturating_sub(1);
-        let count = chunks.len() as u64;
+        let mut count = 0u64;
         let posting = std::time::Instant::now();
         let mut pauses = 0u64;
         for (i, chunk) in chunks.into_iter().enumerate() {
+            // Fault injection: the Oct–Dec 2026 prefix landings, where the first
+            // two chunks arrive and nothing after.
+            if fault == Fault::Prefix && i >= 2 {
+                continue;
+            }
             // Let the target take in one batch before the next arrives.
             if i > 0 && i % mac::PACE_CHUNKS == 0 {
                 thread::sleep(Duration::from_millis(mac::PACE_MS));
@@ -488,7 +518,7 @@ pub fn simulate_typing(text: &str) -> Result<(), String> {
             }
             // Fault injection: reproduce 0024-8368 — only the last character
             // of each chunk, then the whole last chunk.
-            let chunk = if garble && i < last {
+            let chunk = if fault == Fault::Scraps && i < last {
                 chunk.chars().last().map(String::from).unwrap_or_default()
             } else {
                 chunk
@@ -500,6 +530,7 @@ pub fn simulate_typing(text: &str) -> Result<(), String> {
             event.set_flags(CGEventFlags::CGEventFlagNull);
             event.set_string(&chunk);
             event.post(CGEventTapLocation::HID);
+            count += 1;
         }
         {
             use std::sync::atomic::Ordering::Relaxed;
