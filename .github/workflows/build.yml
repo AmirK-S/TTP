@@ -135,6 +135,8 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          # Read from the environment, never spliced into the script.
+          HEAD_MSG: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
 
@@ -148,6 +150,13 @@ jobs:
 
           [ -n "$APPLE_CERTIFICATE" ]    && CAN_SIGN=true    || CAN_SIGN=false
           [ -n "$APPLE_API_KEY_BASE64" ] && CAN_NOTARIZE=true || CAN_NOTARIZE=false
+          # `[no-notarize]` in the pushed commit's message: sign, do not
+          # notarise. For when Apple refuses notarisation for account reasons
+          # (2026-12-19: "A required agreement is missing or has expired")
+          # and a maintainer build is still needed on the maintainer's own Mac.
+          if [[ "${HEAD_MSG:-}" == *"[no-notarize]"* ]]; then
+            CAN_NOTARIZE=false
+          fi
 
           # Cosmetics default to on for maintainer builds; the dispatch input
           # can turn them off. Never on for main/master/PR — the gate stays
@@ -360,8 +369,10 @@ jobs:
           # .p8 contents. The .p8 path comes from APPLE_API_KEY_PATH, set by
           # the "Write App Store Connect API key" step above. All three empty
           # => tauri signs but does not notarise.
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
+          # Empty when notarisation is off, so tauri does not go looking for
+          # a key file the step above did not write.
+          APPLE_API_ISSUER: ${{ steps.mode.outputs.can_notarize == 'true' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ steps.mode.outputs.can_notarize == 'true' && secrets.APPLE_API_KEY_ID || '' }}
           APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
         with:
           args: ${{ steps.build-args.outputs.args }}
