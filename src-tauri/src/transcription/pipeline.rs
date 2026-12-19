@@ -4094,7 +4094,14 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
                 // Direct typing walks the string one synthetic keystroke at a
                 // time, so this scales with the transcription. `paste.decision`
                 // records the strategy; this records what the strategy cost.
-                trace.timed("paste.result", &paste_span, serde_json::json!({ "ok": true }));
+                let mut result = serde_json::json!({ "ok": true });
+                if let Some(typed) = crate::paste::last_typing_stats().filter(|_| use_direct_typing) {
+                    result["chunks"] = typed.chunks.into();
+                    result["inject_ms"] = typed.inject_ms.into();
+                    result["pauses"] = typed.pauses.into();
+                    result["pause_ms"] = typed.pause_ms.into();
+                }
+                trace.timed("paste.result", &paste_span, result);
 
                 // Modifier bits still held when the events went out. This used
                 // to be written by the injection itself through the standalone

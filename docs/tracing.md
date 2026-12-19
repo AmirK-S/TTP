@@ -201,7 +201,7 @@ anything from a missing launch line.
 | `paste.decision` | `type` (direct keystrokes) or `clipboard` (Cmd+V), how many characters, and `app` — the bundle id of the frontmost application, i.e. where the text was aimed. Bundle id only; a window title is user content. Without it, a blind `paste.verify` names no suspect. |
 | `paste.skipped` | Injection was not attempted at all. `reason:"no_accessibility"` — the text went to the clipboard and System Settings was opened for the user. Distinct from `paste.result {"ok":false}`, which means we tried and failed. |
 | `paste.modifiers` | A modifier key was still held at injection time. Only emitted when one was. |
-| `paste.result` | Whether the events were posted. |
+| `paste.result` | Whether the events were posted. On the typing path (macOS) also: `chunks`, the events posted (16 UTF-16 units each at most); `inject_ms`, from the first event to the last, pauses included (`ms` also counts the 25 ms focus settle and any `paste.deferred` wait); `pauses` and `pause_ms`, the drain pauses taken, one after every 16 chunks. A text of 256 units or less goes out in one burst with `pauses:0`; a longer one waits `pause_ms` between batches so the target can take each in (the Claude composer lost the end of 9 of 75 long unpaced bursts, Oct–Dec 2026). |
 | `paste.verify` | Whether they **landed**. See below. |
 | `clipboard.restore` | The user's pre-record clipboard was put back. |
 | `correction_window.started` | The dictionary correction watcher was armed. |
