@@ -238,10 +238,12 @@ static STATE: LazyLock<Mutex<Option<RecordingState>>> = LazyLock::new(|| Mutex::
 ///
 /// Observed 2026-08-30, a 60 ms tap:
 ///
-///     .386 press    → Recording
-///     .446 release  → Processing
-///     .852 capture.stop_failed "No recording in progress"
-///     .930 capture.start                     ← start finishes after the stop
+/// ```text
+/// .386 press    → Recording
+/// .446 release  → Processing
+/// .852 capture.stop_failed "No recording in progress"
+/// .930 capture.start                     ← start finishes after the stop
+/// ```
 ///
 /// The recording was lost, which is bad, and the stream was left running with
 /// nobody holding a handle to stop it, which is worse: the microphone stayed
