@@ -147,6 +147,7 @@ anything from a missing launch line.
 |---|---|
 | `app.launched` | Session boundary, with version and platform. Everything below it belongs to one run of the app. Also carries `build` — version plus the 7-character commit — and it is **the only stage that does**, because it is the only one whose answer is fixed for the process. Its `proc` is therefore the id of a process that really is the app; see "Who wrote this line". |
 | `app.panic` | **The process died of a panic**, and this is the last thing it managed to say. `msg` (capped at 300 characters, with the truncation announced), `location`, and the `thread` that died — the paste injection runs on a `spawn_blocking` worker, the Fn timer on the macOS main thread, and which one it was is half the diagnosis. Written straight to the file by the panic hook rather than through the writer thread, because a queued line does not survive `panic = "abort"`. |
+| `app.exit` | **The process is ending cleanly.** Written once, from `RunEvent::Exit`, and flushed to disk before the process goes. `reason`: `tray_quit`, `update_relaunch`, `uninstall`, `restart` (a restart asked by the frontend, Tauri's restart code) or `exit` (anything else that ends the event loop). `code` is the exit code Tauri was given, `null` when the exit did not come through `AppHandle::exit`. **A process that wrote `app.launched` and no `app.exit` did not end cleanly**: with an `app.panic` it panicked, without one it was killed (SIGKILL, a crash that ran no panic hook, the OS taking it down). Match the two by `proc`, not by order: on an update relaunch the new process's `app.launched` can land before the old one's `app.exit`. Builds before 2026-12-19 never write it, and on Windows a staged update hands over to the installer, which ends the process without the run events: there `update.apply` is the last line. |
 | `hotkey.press` / `hotkey.release` | The Fn/Globe key was seen. **No line here means the input layer never fired** — the recording never started. |
 | `hotkey.trigger_set` | A trigger the tap now listens for: `slot` is `main` or `second` (the optional second trigger, for an external keyboard whose Fn never reaches the Mac), `trigger` a slug — `fn`, `modifier:54`, `key:49+0x80000`, `mouse:3` — or `null` when the second one is removed. Written at launch and on every change. `hotkey.press` carries the same slug. |
 | `hotkey.capture_started` / `hotkey.capture` | Settings asked for a new trigger, and what came of it: `captured` (with the trigger), `rejected` (a bare letter, Caps Lock), `cancelled` (Esc), `timed_out` (15 s — a capture swallows every key, so it cannot be left running), `abandoned` (Settings cancelled). |
@@ -516,6 +517,9 @@ grep app.launched ttp-trace.log
 # The app dying of a panic, with the thread that took it down
 grep app.panic ttp-trace.log
 
+# Sessions and how they ended: a proc with app.launched and no app.exit died
+grep -E 'app\.(launched|exit)' ttp-trace.log
+
 # Dictations handed back at launch after the app died mid-dictation
 grep dictation.recovered ttp-trace.log
 ```
@@ -788,7 +792,9 @@ used to be on this list have moved off it — `vad.*`, `settings.snapshot`,
   installed before `tauri::Builder`, so it covers a panic during Tauri
   `setup()` too. What is still unreported is a death that runs no Rust code
   on the way out: SIGKILL, a segfault, an OOM kill, the window server tearing
-  the process down.
+  the process down. Since 2026-12-19 such a death is at least visible by
+  absence: every clean exit writes `app.exit`, so a process with an
+  `app.launched` and no `app.exit` died. Why it died is still not recorded.
 
 What remains:
 

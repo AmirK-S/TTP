@@ -215,6 +215,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .tooltip(crate::i18n::tr("tray.tooltip"))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "quit" => {
+                crate::note_exit_reason("tray_quit");
                 app.exit(0);
             }
             "settings" => {

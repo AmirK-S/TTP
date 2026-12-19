@@ -548,6 +548,34 @@ fn consume_self_update_marker(app: &AppHandle) {
     }
 }
 
+/// Why this process is about to exit, named by the path that asked for it.
+/// Read when `RunEvent::Exit` arrives; see [`trace_app_exit`].
+static EXIT_REASON: Mutex<Option<&'static str>> = Mutex::new(None);
+static EXIT_TRACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Name the reason for the exit the caller is about to request.
+pub(crate) fn note_exit_reason(reason: &'static str) {
+    if let Ok(mut slot) = EXIT_REASON.lock() {
+        *slot = Some(reason);
+    }
+}
+
+/// Write `app.exit` once, and wait for it to reach the disk.
+///
+/// The clean ending of a session. On 2026-12-07 the process died during a
+/// dictation's polish call and was relaunched six seconds later, and the
+/// trace could not say whether it had quit or been killed. With this line,
+/// a process that wrote `app.launched` and no `app.exit` died: with no
+/// `app.panic` either, it was killed (SIGKILL, a crash that ran no panic
+/// hook, the OS taking it down).
+pub(crate) fn trace_app_exit(reason: &str, code: Option<i32>) {
+    if EXIT_TRACED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    trace::event("app.exit", serde_json::json!({ "reason": reason, "code": code }));
+    trace::flush();
+}
+
 /// True when this launch came from an idle self-update: the frontend then
 /// leaves What's New for the next time Settings is opened.
 #[tauri::command]
@@ -740,11 +768,15 @@ pub fn relaunch_app_via_launchservices(app: AppHandle) -> Result<(), String> {
 
         // Give LaunchServices time to register the new process before we die.
         std::thread::sleep(std::time::Duration::from_millis(300));
+        note_exit_reason("update_relaunch");
         app.exit(0);
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
+        // Written here rather than on `RunEvent::Exit`: called from the main
+        // thread, `restart()` skips the run events and restarts directly.
+        trace_app_exit("update_relaunch", None);
         // app.restart() triggers a process exit + respawn; on Windows it
         // works reliably because there's no Gatekeeper to negotiate.
         app.restart();
@@ -1157,6 +1189,9 @@ pub fn run() {
                 .build(),
         );
 
+    // The code of the last `ExitRequested`, for the `app.exit` line.
+    let mut exit_code: Option<i32> = None;
+
     builder
         .manage(Mutex::new(AppState::default()))
         .manage(Mutex::new(RecordingContext::default()))
@@ -1476,7 +1511,23 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_, _| {});
+        .run(move |_, event| match event {
+            tauri::RunEvent::ExitRequested { code, .. } => exit_code = code,
+            // Every clean way out arrives here: tray Quit, the update
+            // relaunch, uninstall, a restart from the frontend. A path that
+            // names no reason is `restart` (Tauri's restart code) or `exit`
+            // (anything else that ends the event loop).
+            tauri::RunEvent::Exit => {
+                let named = EXIT_REASON.lock().ok().and_then(|slot| *slot);
+                let reason = named.unwrap_or(if exit_code == Some(tauri::RESTART_EXIT_CODE) {
+                    "restart"
+                } else {
+                    "exit"
+                });
+                trace_app_exit(reason, exit_code);
+            }
+            _ => {}
+        });
 }
 
 

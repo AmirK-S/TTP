@@ -61,6 +61,7 @@ pub fn uninstall_app(app: tauri::AppHandle) -> Result<(), String> {
         // 4. Give the spawn a beat to land, then quit. The script's first
         //    action is `sleep 2` so we have plenty of margin.
         std::thread::sleep(std::time::Duration::from_millis(150));
+        crate::note_exit_reason("uninstall");
         app.exit(0);
         Ok(())
     }
