@@ -374,8 +374,21 @@ fn notify(app: &AppHandle, message: &str) {
 
 /// Whether the pipeline may move the state machine from `current` to `target`.
 /// Split out of `set_state` so the rule is testable without an `AppHandle`.
-fn pipeline_may_transition(current: &RecordingState, target: &RecordingState) -> bool {
-    !(*target == RecordingState::Idle && *current == RecordingState::Recording)
+///
+/// `serving` is the press the state machine serves now, `own` the press this
+/// dictation belongs to (`capture_driver::dictation_press`, `None` when not
+/// known). Since 2026-12 the next press can be released, and be in
+/// Processing, before this dictation's last Idle: that Idle must not end it.
+fn pipeline_may_transition(
+    current: &RecordingState,
+    target: &RecordingState,
+    serving: u64,
+    own: Option<u64>,
+) -> bool {
+    if *target != RecordingState::Idle || *current == RecordingState::Idle {
+        return true;
+    }
+    *current != RecordingState::Recording && own.map_or(true, |p| p == serving)
 }
 
 /// Set the app state from the pipeline (updates frontend via event).
@@ -403,11 +416,14 @@ fn set_state(app: &AppHandle, state: RecordingState) {
         );
         return;
     };
-    if !pipeline_may_transition(&guard.recording_state, &state) {
-        crate::trace::event(
-            "state.idle_skipped",
-            serde_json::json!({ "reason": "newer_recording_in_progress" }),
-        );
+    let own = crate::capture_driver::dictation_press();
+    if !pipeline_may_transition(&guard.recording_state, &state, guard.press, own) {
+        let reason = if guard.recording_state == RecordingState::Recording {
+            "newer_recording_in_progress"
+        } else {
+            "newer_press_processing"
+        };
+        crate::trace::event("state.idle_skipped", serde_json::json!({ "reason": reason }));
         return;
     }
     guard.set_state(state, app);
@@ -4691,102 +4707,29 @@ async fn repair_partial_landing(
     "repair_failed"
 }
 
-/// Tauri command to process a completed recording
-///
-/// Called by frontend after mic-recorder stops and returns the file path.
-/// Runs the full transcription pipeline asynchronously.
-#[tauri::command]
-pub async fn process_audio(app: AppHandle, audio_path: String) -> Result<String, String> {
-    // CRITICAL: every early-return Err MUST first reset state to Idle.
-    // process_audio is called when the recording state machine is already
-    // in Processing (set by shortcuts::stop_recording before stop_recording
-    // IPC returns the path to JS). If we Err out without resetting state,
-    // the app stays in Processing forever and ALL subsequent shortcut
-    // presses are no-ops (handle_shortcut_pressed only acts on Idle or
-    // Recording states). v3.1.0 user reported this exact stuck state after
-    // a Ctrl+Space double-tap on Windows: very short recording triggered an
-    // early-return path that bypassed the set_state in process_recording.
-    //
-    // The helper guarantees that every Err on the path between the start
-    // of this function and the call into process_recording flips state
-    // back to Idle and emits the user-facing error pill.
-    // Every one of these paths throws away audio the user has already
-    // spoken, before `process_recording` opens a trace — so without this the
-    // dictation simply vanishes between `capture.stop` and nothing at all.
-    let err_idle = |app: &AppHandle, key: &str| -> String {
-        crate::trace::event(
-            "dictation.rejected",
-            serde_json::json!({ "reason": key }),
-        );
-        crate::logging::log_warn(&format!(
-            "[Pipeline] Recording rejected before transcription: {}",
-            key
-        ));
-        emit_progress(app, "error", key, None);
-        set_state(app, RecordingState::Idle);
-        key.to_string()
-    };
-
-    // No rate limit here, on purpose. Until December 2026 a `governor` GCRA
-    // limiter (20 per minute) sat at this point. Its clock, `quanta`, reads the
-    // raw `cntvct_el0` counter on Apple Silicon, which on an M5 under macOS 27
-    // does not follow system time across sleep (measured 84 h against 479 h of
-    // `mach_absolute_time`). The clock went backwards, the limiter's deadline
-    // stayed in the future, and from 2026-12-15 13:23 to 12-17 15:56 it
-    // rejected all fourteen dictations, the audio already spoken, until the
-    // app was relaunched. A limiter at this point can only ever throw speech
-    // away: every call needs a fresh WAV from `stop_recording` inside the
-    // recordings dir (checked below), which a runaway loop cannot produce.
-
-    // SECURITY: confine `audio_path` to the app's recordings dir. Without this,
-    // a compromised renderer (XSS via an i18n string, malicious webview content,
-    // a future dev oversight) could pass any local path — `~/.ssh/id_ed25519`,
-    // `/etc/passwd`, a Keychain export — and we'd happily upload its bytes to
-    // Groq Whisper and surface the result back. Canonicalize both sides so
-    // symlinks, `..`, and `/var`↔`/private/var` (macOS) collapse before the
-    // prefix check.
-    //
-    // On Windows, `std::fs::canonicalize` returns paths with the `\\?\`
-    // extended-length prefix, so we canonicalize BOTH sides — comparing a
-    // bare path against a `\\?\C:\...` would otherwise wrongly reject every
-    // recording.
-    let recordings_dir = match crate::recording::get_recording_dir(&app) {
-        Ok(d) => d,
-        Err(_) => return Err(err_idle(&app, "error.audio_file_not_found")),
-    };
-    let recordings_canon = std::fs::canonicalize(&recordings_dir).unwrap_or(recordings_dir);
-    let audio_canon = match std::fs::canonicalize(&audio_path) {
-        Ok(c) => c,
-        Err(_) => return Err(err_idle(&app, "error.audio_file_not_found")),
-    };
-    if !audio_canon.starts_with(&recordings_canon) {
-        crate::logging::log_error(&format!(
-            "process_audio rejected out-of-tree path (canonical parent: {})",
-            audio_canon.parent().map(|p| p.display().to_string()).unwrap_or_default()
-        ));
-        return Err(err_idle(&app, "error.audio_file_not_found"));
-    }
-    // Pass the canonical path forward — downstream fs::remove_file calls now
-    // operate on a verified path, not the renderer-supplied string.
-    let audio_path_str = match audio_canon.to_str() {
-        Some(s) => s.to_string(),
-        None => return Err(err_idle(&app, "error.audio_file_not_found")),
-    };
-    process_recording(&app, audio_path_str).await
-}
-
 #[cfg(test)]
 mod pipeline_state_tests {
     use super::*;
 
+    use RecordingState::{Idle, Processing, Recording};
+
     #[test]
     fn a_finishing_dictation_does_not_end_a_newer_recording() {
-        assert!(!pipeline_may_transition(&RecordingState::Recording, &RecordingState::Idle));
+        assert!(!pipeline_may_transition(&Recording, &Idle, 8, Some(7)));
+        assert!(!pipeline_may_transition(&Recording, &Idle, 8, None));
     }
 
     #[test]
-    fn a_finishing_dictation_still_returns_processing_to_idle() {
-        assert!(pipeline_may_transition(&RecordingState::Processing, &RecordingState::Idle));
-        assert!(pipeline_may_transition(&RecordingState::Idle, &RecordingState::Idle));
+    fn a_finishing_dictation_still_returns_its_own_processing_to_idle() {
+        assert!(pipeline_may_transition(&Processing, &Idle, 7, Some(7)));
+        assert!(pipeline_may_transition(&Idle, &Idle, 8, Some(7)));
+        // Started outside the driver: the old rule.
+        assert!(pipeline_may_transition(&Processing, &Idle, 8, None));
+    }
+
+    #[test]
+    fn a_finishing_dictation_does_not_end_the_next_press_in_processing() {
+        // Press 8 was released while dictation 7 was still polishing.
+        assert!(!pipeline_may_transition(&Processing, &Idle, 8, Some(7)));
     }
 }

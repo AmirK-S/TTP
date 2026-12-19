@@ -204,6 +204,9 @@ struct RecordingState {
     /// key release has all arrived. See `drain_complete`.
     started_at: std::time::Instant,
     samples_per_sec: u64,
+    /// The press (`AppState::press`) this capture serves. A stream error is
+    /// matched against it, so it can only ever close its own capture.
+    press: u64,
 }
 
 /// Longest the stop waits for late audio — the old fixed drain.
@@ -534,9 +537,11 @@ mod rms_tests {
 /// build — and every one of them means the user pressed the hotkey, spoke,
 /// and got nothing. Tracing them individually would leave the next one added
 /// untraced by default; tracing the boundary cannot miss any.
-#[command]
-pub async fn start_recording<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    let result = start_recording_inner(app).await;
+pub async fn start_recording<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    pending: PendingStart,
+) -> Result<StartOutcome, String> {
+    let result = start_recording_inner(app, pending).await;
     if let Err(ref e) = result {
         log_error(&format!("[AudioCapture] start_recording failed: {}", e));
         crate::trace::event("capture.start_failed", serde_json::json!({ "error": e }));
@@ -544,12 +549,47 @@ pub async fn start_recording<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(),
     result
 }
 
-async fn start_recording_inner<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    // Released on every exit path below — including the nine `?` ones — by
-    // the guard, so a failed start can never wedge a subsequent stop. The
-    // ticket carries the generation of the press this start belongs to.
-    let ticket = crate::capture_arbiter::ARBITER.begin_start();
-    let _starting_guard = StartingGuard;
+/// A start registered with the arbiter, not yet run.
+///
+/// `capture_driver` registers it when it reads the Start command, in queue
+/// order, and only then hands it to a thread. So the Stop queued behind it
+/// always sees a start in flight, however late that thread gets to run: the
+/// arbiter's first hole (a start dispatched but not yet polled) is closed by
+/// construction. Dropping it releases the arbiter, however the start ends,
+/// including when it never runs at all.
+pub(crate) struct PendingStart {
+    ticket: crate::capture_arbiter::StartTicket,
+    press: u64,
+    _guard: StartingGuard,
+}
+
+pub(crate) fn register_start(press: u64) -> PendingStart {
+    PendingStart {
+        ticket: crate::capture_arbiter::ARBITER.begin_start(),
+        press,
+        _guard: StartingGuard,
+    }
+}
+
+/// How a start that did not fail ended.
+#[derive(Debug, PartialEq)]
+pub(crate) enum StartOutcome {
+    /// The capture is published; the next stop collects it.
+    Live,
+    /// The stream was built too late for its press and closed at once
+    /// (`capture.orphan_prevented`). Nothing to stop.
+    Refused,
+}
+
+async fn start_recording_inner<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    pending: PendingStart,
+) -> Result<StartOutcome, String> {
+    // Released on every exit path below — including the nine `?` ones — when
+    // `pending` drops, so a failed start can never wedge a subsequent stop.
+    // The ticket carries the generation of the press this start belongs to.
+    let ticket = pending.ticket;
+    let press = pending.press;
     // How long this start takes to get from "dispatched" to "stream built".
     // The whole race is a function of that number, and it was never recorded.
     let start_span = crate::trace::Span::start();
@@ -695,7 +735,7 @@ async fn start_recording_inner<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(
     SAMPLE_LIMIT.store(sample_limit, Ordering::SeqCst);
     SAMPLE_CAP_HIT.store(false, Ordering::SeqCst);
     crate::mic_release::note_stream_built();
-    let first_try = build_and_play(&device, &supported_config, &writer_handle, &samples_written, &app);
+    let first_try = build_and_play(&device, &supported_config, &writer_handle, &samples_written, &app, press);
     // The device refused the configuration it reported as its default. On
     // 2026-12-05 the Mac's own microphone did that four times in two hours,
     // across a relaunch: `build_input_stream(f32): The requested stream
@@ -739,7 +779,7 @@ async fn start_recording_inner<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(
                 SAMPLE_LIMIT.store(sample_limit_for(alt.sample_rate(), alt.channels()), Ordering::SeqCst);
                 arm_dead_input_watch();
                 crate::mic_release::note_stream_built();
-                match build_and_play(&device, &alt, &writer_handle, &samples_written, &app) {
+                match build_and_play(&device, &alt, &writer_handle, &samples_written, &app, press) {
                     Ok(stream) => {
                         crate::trace::event(
                             "capture.config_fallback",
@@ -835,7 +875,7 @@ async fn start_recording_inner<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(
         // above is the record, and it names the reason, the device and how
         // long the start took. What is deliberately unchanged is the user's
         // experience of an abandoned press.
-        return Ok(());
+        return Ok(StartOutcome::Refused);
     }
     // Read the screen now, while the app the user is dictating into still has
     // focus. Its own thread: the key press never waits on a slow app.
@@ -850,8 +890,9 @@ async fn start_recording_inner<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(
         samples_written,
         started_at,
         samples_per_sec,
+        press,
     });
-    Ok(())
+    Ok(StartOutcome::Live)
 }
 
 /// Tells the arbiter the start has returned, however it returned.
@@ -1006,7 +1047,26 @@ fn close_and_discard(capture: RecordingState, site: &'static str) -> Discarded {
 /// recording the user believes they made is gone, and "No recording in
 /// progress" in particular means the state machine and the input layer had
 /// already diverged.
-#[command]
+/// Close the live capture if it belongs to `press`, and discard its audio.
+///
+/// For a stream that died under the user. The check and the take share one
+/// critical section, so an error from an older stream can never close a
+/// newer press's capture. Returns whether there was anything to close.
+pub(crate) fn abort_capture(press: u64) -> bool {
+    let stopping = StoppingGuard::begin();
+    let capture = {
+        let Ok(mut state) = STATE.lock() else { return false };
+        match state.as_ref() {
+            Some(live) if live.press == press => state.take(),
+            _ => None,
+        }
+    };
+    let Some(capture) = capture else { return false };
+    stopping.took_capture();
+    close_and_discard(capture, "aborted");
+    true
+}
+
 pub async fn stop_recording() -> Result<PathBuf, String> {
     let result = stop_recording_inner().await;
     if let Err(ref e) = result {
@@ -1201,8 +1261,9 @@ fn build_and_play(
     writer: &WavWriterHandle,
     samples_written: &Arc<AtomicU64>,
     app: &AppHandle<impl tauri::Runtime>,
+    press: u64,
 ) -> Result<Stream, String> {
-    let stream = build_stream(device, config, writer, samples_written, app)?;
+    let stream = build_stream(device, config, writer, samples_written, app, press)?;
     stream
         .play()
         .map_err(|e| format!("Failed to start audio stream: {}", e))?;
@@ -1297,10 +1358,11 @@ fn build_stream(
     writer: &WavWriterHandle,
     samples_written: &Arc<AtomicU64>,
     app: &AppHandle<impl tauri::Runtime>,
+    press: u64,
 ) -> Result<Stream, String> {
     let config: cpal::StreamConfig = supported.config();
     let err_app = app.clone();
-    let err_fn = move |e: cpal::StreamError| handle_stream_error(&err_app, e);
+    let err_fn = move |e: cpal::StreamError| handle_stream_error(&err_app, press, e);
     // Read once and moved into the callback: the limit belongs to this
     // stream, and a later start re-arming the static cannot change it.
     let limit = SAMPLE_LIMIT.load(Ordering::SeqCst);
@@ -1414,8 +1476,9 @@ where
 }
 
 /// A fatal cpal stream error on the capture stream: the recording is lost.
-/// `crate::capture_driver` closes it and shows the error pill.
-fn handle_stream_error<R: tauri::Runtime>(app: &AppHandle<R>, e: cpal::StreamError) {
+/// `crate::capture_driver` closes it and shows the error pill, if it is
+/// still the live capture of `press`.
+fn handle_stream_error<R: tauri::Runtime>(app: &AppHandle<R>, press: u64, e: cpal::StreamError) {
     let msg = e.to_string();
     log_error(&format!("[AudioCapture] cpal stream error: {}", msg));
     sentry::add_breadcrumb(sentry::Breadcrumb {
@@ -1431,7 +1494,7 @@ fn handle_stream_error<R: tauri::Runtime>(app: &AppHandle<R>, e: cpal::StreamErr
     let payload = serde_json::json!({ "source": "capture", "message": msg });
     app.emit("audio-stream-error", payload).ok();
     // The recording is lost from here on: close it and tell the user.
-    crate::capture_driver::request(crate::capture_driver::Command::Abort { reason: msg });
+    crate::capture_driver::request(crate::capture_driver::Command::Abort { press, reason: msg });
 }
 
 fn build_save_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
@@ -1441,7 +1504,11 @@ fn build_save_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, Str
         .map_err(|e| format!("app_data_dir: {}", e))?
         .join("recordings");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create recordings dir: {}", e))?;
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    // Milliseconds since 2026-12: without the hop through the webview, a
+    // short dictation and the next press can start in the same second, and a
+    // shared name would let the second capture truncate the first's WAV
+    // before the pipeline read it.
+    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
     Ok(dir.join(format!("recording_{}.wav", timestamp)))
 }
 

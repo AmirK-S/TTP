@@ -69,6 +69,11 @@ pub struct AppState {
     /// (`fnkey.rs::HANDS_FREE_STOP_GRACE_MS`) and by the pipeline's failure
     /// telemetry to attribute "how long was the session before it died".
     pub recording_started_at: Option<Instant>,
+    /// Counts real entries into Recording: which press the state machine is
+    /// serving now. `capture_driver` and the pipeline compare it with the
+    /// press they work for before returning to Idle, so a dictation that
+    /// finishes late can never end a newer one.
+    pub press: u64,
 }
 
 impl Default for AppState {
@@ -78,6 +83,7 @@ impl Default for AppState {
             session_hands_free: None,
             last_shortcut_time: None,
             recording_started_at: None,
+            press: 0,
         }
     }
 }
@@ -121,6 +127,7 @@ impl AppState {
                 // supersede a start that is already in flight for the first.
                 if old_state != RecordingState::Recording {
                     crate::capture_arbiter::ARBITER.user_wants_capture();
+                    self.press = self.press.wrapping_add(1);
                 }
                 if self.recording_started_at.is_none() {
                     self.recording_started_at = Some(Instant::now());
@@ -201,10 +208,10 @@ impl AppState {
         // Open and close the microphone from here rather than from the
         // webview's reaction to the event above. See `crate::capture_driver`.
         if state == RecordingState::Recording && old_state != RecordingState::Recording {
-            crate::capture_driver::request(crate::capture_driver::Command::Start);
+            crate::capture_driver::request(crate::capture_driver::Command::Start { press: self.press });
         } else if old_state == RecordingState::Recording && state == RecordingState::Processing {
             let held = self.recording_started_at.map(|t| t.elapsed());
-            crate::capture_driver::request(crate::capture_driver::Command::Stop { held });
+            crate::capture_driver::request(crate::capture_driver::Command::Stop { press: self.press, held });
         }
     }
 

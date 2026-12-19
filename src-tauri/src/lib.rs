@@ -77,7 +77,6 @@ use permissions::{
 use recording::RecordingContext;
 use settings::{get_settings, reset_settings, set_settings, open_settings_window};
 use state::AppState;
-use transcription::process_audio;
 use usage::{get_analytics_summary, get_usage_stats};
 use whatsnew::{check_whats_new, dismiss_whats_new};
 use std::sync::Mutex;
@@ -1399,10 +1398,7 @@ pub fn run() {
             cosmetics::list_sound_packs,
             cosmetics::cosmetics_unlocked,
             sounds::preview_sound_pack,
-            audio_capture::start_recording,
-            audio_capture::stop_recording,
             audio_capture::list_audio_input_devices,
-            process_audio,
             get_settings,
             set_settings,
             reset_settings,

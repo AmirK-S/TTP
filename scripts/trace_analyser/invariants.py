@@ -166,6 +166,7 @@ KNOWN_STAGES = {
     # fallback when a device refuses its own default configuration.
     "capture.start_slow", "capture.aborted", "capture.driver_lost",
     "capture.config_refused", "capture.config_fallback",
+    "recording.process_failed",
     # `audio.rms` below has no emitter left in the source and is kept on
     # purpose: it is the pre-`audio.signal` schema generation, 52 dictations
     # of it are in the corpus, and dropping it would list a stage the app once
@@ -188,6 +189,9 @@ CAPTURE_CLOSED_BY = {
     "capture.start_failed",
     "capture.orphan_prevented", "capture.orphan_reclaimed",
     "capture.stale_dropped",
+    # 2026-12: a stream that died under the user is closed and discarded by
+    # `capture_driver` without a `capture.stop`.
+    "capture.aborted",
 }
 
 # The arbiter's two "I closed a stream" events. After either one the

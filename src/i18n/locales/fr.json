@@ -45,6 +45,7 @@
     "recording_already_in_progress": "Enregistrement déjà en cours. Arrête-le d'abord.",
     "microphone_generic": "Erreur micro : {{error}}",
     "audio_stream_interrupted": "Une autre app a pris le micro. Réessaie.",
+    "microphone_slow": "Le micro a mis trop de temps à s'ouvrir. Réessaie.",
     "input_monitoring_required": "TTP a besoin de la Surveillance des entrées pour entendre ton raccourci. Ouvre Réglages Système → Confidentialité et sécurité → Surveillance des entrées, active TTP, puis redémarre l'app.",
     "license_key_empty": "La clé de licence ne peut pas être vide",
     "license_none_to_deactivate": "Aucune licence à désactiver",

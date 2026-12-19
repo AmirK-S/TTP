@@ -8,5 +8,5 @@ pub mod polish; // public for tests/polish_golden.rs; see lib.rs
 pub(crate) mod whisper;
 pub(crate) mod backup;
 
-pub(crate) use pipeline::{process_audio, process_recording};
+pub(crate) use pipeline::process_recording;
 pub(crate) use whisper::transcribe_audio;

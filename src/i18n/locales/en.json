@@ -45,6 +45,7 @@
     "recording_already_in_progress": "Already recording. Stop the current session first.",
     "microphone_generic": "Mic error: {{error}}",
     "audio_stream_interrupted": "Another app grabbed the mic. Try again.",
+    "microphone_slow": "The mic took too long to open. Try again.",
     "input_monitoring_required": "TTP needs Input Monitoring to hear your trigger. Open System Settings → Privacy & Security → Input Monitoring, turn TTP on, then restart the app.",
     "license_key_empty": "License key cannot be empty",
     "license_none_to_deactivate": "No license to deactivate",
