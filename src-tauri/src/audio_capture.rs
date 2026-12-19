@@ -695,10 +695,80 @@ async fn start_recording_inner<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(
     SAMPLE_LIMIT.store(sample_limit, Ordering::SeqCst);
     SAMPLE_CAP_HIT.store(false, Ordering::SeqCst);
     crate::mic_release::note_stream_built();
-    let stream = build_stream(&device, &supported_config, &writer_handle, &samples_written, &app)?;
-    stream
-        .play()
-        .map_err(|e| format!("Failed to start audio stream: {}", e))?;
+    let first_try = build_and_play(&device, &supported_config, &writer_handle, &samples_written, &app);
+    // The device refused the configuration it reported as its default. On
+    // 2026-12-05 the Mac's own microphone did that four times in two hours,
+    // across a relaunch: `build_input_stream(f32): The requested stream
+    // configuration is not supported by the device.` Nothing was retried and
+    // nothing said what the device would have accepted. Now the refusal names
+    // the device's supported configurations, and up to two of them are tried.
+    let (stream, config) = match first_try {
+        Ok(stream) => (stream, config),
+        Err(refused) => {
+            // Armed above for a stream that never ran: left armed, it fired
+            // `capture.dead_input_detected` at the next press, timed from
+            // this failure (2026-12-05: 2.4 s, then 101 minutes).
+            disarm_dead_input_watch();
+            let ranges: Vec<ConfigRange> = device
+                .supported_input_configs()
+                .map(|it| it.map(|r| ConfigRange::from_cpal(&r)).collect())
+                .unwrap_or_default();
+            let tried = ConfigChoice::of(&supported_config);
+            let candidates = fallback_configs(&tried, &ranges);
+            crate::trace::event(
+                "capture.config_refused",
+                serde_json::json!({
+                    "device": device_name,
+                    "error": refused,
+                    "tried": tried.slug(),
+                    "supported": ranges.iter().map(ConfigRange::slug).collect::<Vec<_>>(),
+                    "candidates": candidates.iter().map(ConfigChoice::slug).collect::<Vec<_>>(),
+                }),
+            );
+            let mut rescued = None;
+            for choice in candidates {
+                let Some(alt) = choice.to_cpal(&device) else { continue };
+                // The refused attempt's writer still holds the file; replace
+                // it with one whose header matches the new configuration.
+                let Ok(writer) = WavWriter::create(&save_path, wav_spec_from_config(&alt)) else {
+                    continue;
+                };
+                if let Ok(mut slot) = writer_handle.lock() {
+                    *slot = Some(writer);
+                }
+                SAMPLE_LIMIT.store(sample_limit_for(alt.sample_rate(), alt.channels()), Ordering::SeqCst);
+                arm_dead_input_watch();
+                crate::mic_release::note_stream_built();
+                match build_and_play(&device, &alt, &writer_handle, &samples_written, &app) {
+                    Ok(stream) => {
+                        crate::trace::event(
+                            "capture.config_fallback",
+                            serde_json::json!({ "device": device_name, "using": choice.slug() }),
+                        );
+                        rescued = Some((stream, alt));
+                        break;
+                    }
+                    Err(e) => {
+                        disarm_dead_input_watch();
+                        log_warn(&format!("[AudioCapture] fallback {} refused too: {}", choice.slug(), e));
+                    }
+                }
+            }
+            match rescued {
+                Some(found) => found,
+                None => {
+                    // The writer made an empty file before the first build.
+                    if let Ok(mut slot) = writer_handle.lock() {
+                        if let Some(w) = slot.take() {
+                            let _ = w.finalize();
+                        }
+                    }
+                    let _ = std::fs::remove_file(&save_path);
+                    return Err(refused);
+                }
+            }
+        }
+    };
     let started_at = std::time::Instant::now();
     let samples_per_sec = config.sample_rate() as u64 * config.channels() as u64;
     // Words spoken before this instant are not in the recording. A start of
@@ -1124,6 +1194,103 @@ async fn stop_recording_inner() -> Result<PathBuf, String> {
     Ok(state.save_path)
 }
 
+/// Build the input stream and start it: the two calls a device can refuse.
+fn build_and_play(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    writer: &WavWriterHandle,
+    samples_written: &Arc<AtomicU64>,
+    app: &AppHandle<impl tauri::Runtime>,
+) -> Result<Stream, String> {
+    let stream = build_stream(device, config, writer, samples_written, app)?;
+    stream
+        .play()
+        .map_err(|e| format!("Failed to start audio stream: {}", e))?;
+    Ok(stream)
+}
+
+/// One input configuration a device says it can do, reduced to what the
+/// fallback compares. Plain data, so `fallback_configs` is testable without
+/// a device.
+#[derive(Clone, Debug, PartialEq)]
+struct ConfigRange {
+    min_rate: u32,
+    max_rate: u32,
+    channels: u16,
+    format: cpal::SampleFormat,
+}
+
+impl ConfigRange {
+    fn from_cpal(r: &cpal::SupportedStreamConfigRange) -> Self {
+        Self {
+            min_rate: r.min_sample_rate(),
+            max_rate: r.max_sample_rate(),
+            channels: r.channels(),
+            format: r.sample_format(),
+        }
+    }
+
+    fn slug(&self) -> String {
+        format!("{}-{}/{}/{:?}", self.min_rate, self.max_rate, self.channels, self.format)
+    }
+}
+
+/// A concrete configuration to try.
+#[derive(Clone, Debug, PartialEq)]
+struct ConfigChoice {
+    rate: u32,
+    channels: u16,
+    format: cpal::SampleFormat,
+}
+
+impl ConfigChoice {
+    fn of(c: &cpal::SupportedStreamConfig) -> Self {
+        Self { rate: c.sample_rate(), channels: c.channels(), format: c.sample_format() }
+    }
+
+    fn slug(&self) -> String {
+        format!("{}/{}/{:?}", self.rate, self.channels, self.format)
+    }
+
+    /// Find this choice again among the device's ranges, as a cpal config.
+    fn to_cpal(&self, device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
+        device.supported_input_configs().ok()?.find_map(|r| {
+            (r.channels() == self.channels
+                && r.sample_format() == self.format
+                && r.min_sample_rate() <= self.rate
+                && self.rate <= r.max_sample_rate())
+            .then(|| r.with_sample_rate(self.rate))
+        })
+    }
+}
+
+/// Up to two configurations to try after `refused`, best first: the same
+/// channel count before another, then the same sample format before another;
+/// within a range, the refused rate, else 48 kHz, else 44.1 kHz, else its
+/// highest. Only formats `build_stream` can write are offered.
+fn fallback_configs(refused: &ConfigChoice, ranges: &[ConfigRange]) -> Vec<ConfigChoice> {
+    use cpal::SampleFormat as F;
+    let mut scored: Vec<(u8, ConfigChoice)> = Vec::new();
+    for r in ranges {
+        if !matches!(r.format, F::I8 | F::I16 | F::I32 | F::F32) {
+            continue;
+        }
+        let rate = [refused.rate, 48_000, 44_100]
+            .into_iter()
+            .find(|&rate| r.min_rate <= rate && rate <= r.max_rate)
+            .unwrap_or(r.max_rate);
+        let choice = ConfigChoice { rate, channels: r.channels, format: r.format };
+        if choice == *refused || scored.iter().any(|(_, c)| *c == choice) {
+            continue;
+        }
+        let score = 2 * u8::from(r.channels == refused.channels) + u8::from(r.format == refused.format);
+        scored.push((score, choice));
+    }
+    // Stable sort: among equals, the device's own order is kept.
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, c)| c).take(2).collect()
+}
+
 fn build_stream(
     device: &cpal::Device,
     supported: &cpal::SupportedStreamConfig,
@@ -1289,6 +1456,50 @@ fn wav_spec_from_config(config: &cpal::SupportedStreamConfig) -> WavSpec {
         sample_rate: config.sample_rate(),
         bits_per_sample: (config.sample_format().sample_size() * 8) as u16,
         sample_format,
+    }
+}
+
+#[cfg(test)]
+mod fallback_config_tests {
+    use super::*;
+    use cpal::SampleFormat as F;
+
+    fn range(min: u32, max: u32, ch: u16, f: F) -> ConfigRange {
+        ConfigRange { min_rate: min, max_rate: max, channels: ch, format: f }
+    }
+
+    #[test]
+    fn the_refused_configuration_is_never_offered_back() {
+        let refused = ConfigChoice { rate: 48_000, channels: 1, format: F::F32 };
+        assert!(fallback_configs(&refused, &[range(48_000, 48_000, 1, F::F32)]).is_empty());
+    }
+
+    #[test]
+    fn same_channels_and_format_come_first() {
+        let refused = ConfigChoice { rate: 48_000, channels: 1, format: F::F32 };
+        let got = fallback_configs(
+            &refused,
+            &[
+                range(8_000, 48_000, 2, F::I16),
+                range(48_000, 48_000, 1, F::F32),
+                range(44_100, 44_100, 1, F::F32),
+                range(16_000, 96_000, 1, F::I16),
+            ],
+        );
+        assert_eq!(
+            got,
+            vec![
+                ConfigChoice { rate: 44_100, channels: 1, format: F::F32 },
+                ConfigChoice { rate: 48_000, channels: 1, format: F::I16 },
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_the_writer_cannot_take_are_skipped_and_rates_fall_back_to_the_range() {
+        let refused = ConfigChoice { rate: 48_000, channels: 1, format: F::F32 };
+        let got = fallback_configs(&refused, &[range(48_000, 48_000, 1, F::U16), range(8_000, 24_000, 1, F::I16)]);
+        assert_eq!(got, vec![ConfigChoice { rate: 24_000, channels: 1, format: F::I16 }]);
     }
 }
 
