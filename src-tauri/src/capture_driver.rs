@@ -110,26 +110,23 @@ async fn worker(app: AppHandle, mut rx: mpsc::UnboundedReceiver<Command>) {
         match cmd {
             Command::Start { press } => {
                 let pending = crate::audio_capture::register_start(press);
-                let app = app.clone();
-                // CoreAudio calls block: a thread of their own, not the
-                // worker and not one of the runtime's.
-                tauri::async_runtime::spawn_blocking(move || {
-                    let result = tauri::async_runtime::block_on(
-                        crate::audio_capture::start_recording(app.clone(), pending),
-                    );
-                    if let Err(e) = result {
-                        // `start_recording` has traced `capture.start_failed`.
-                        emit_error(&app, &start_error_key(&e), Some(&e));
-                        return_to_idle(&app, press);
-                    }
-                });
+                let start = run_start(app.clone(), pending, press);
+                // CoreAudio calls block: on macOS a thread of their own, not
+                // the worker and not one of the runtime's. On Windows the
+                // stream is built on a runtime thread as it always was: those
+                // never exit, and WASAPI's per-thread COM state goes with a
+                // blocking-pool thread that does.
+                #[cfg(not(target_os = "windows"))]
+                tauri::async_runtime::spawn_blocking(move || tauri::async_runtime::block_on(start));
+                #[cfg(target_os = "windows")]
+                tauri::async_runtime::spawn(start);
             }
             Command::Stop { press, held } => {
                 let tap_ms = too_short(held);
                 if let Some(ms) = tap_ms {
                     crate::trace::event("recording.too_short", serde_json::json!({ "ms": ms }));
                 }
-                match crate::audio_capture::stop_recording().await {
+                match crate::audio_capture::stop_recording(press).await {
                     Ok(path) if tap_ms.is_some() => {
                         let _ = std::fs::remove_file(&path);
                         return_to_idle(&app, press);
@@ -153,7 +150,7 @@ async fn worker(app: AppHandle, mut rx: mpsc::UnboundedReceiver<Command>) {
                         // it when it lands, and the user should know why
                         // nothing was transcribed. A start that failed has
                         // already said so.
-                        if tap_ms.is_none() && crate::capture_arbiter::ARBITER.start_in_flight() {
+                        if tap_ms.is_none() && crate::capture_arbiter::ARBITER.start_in_flight_for(press) {
                             emit_error(&app, "error.microphone_slow", None);
                         }
                         // Rust returns the state machine to Idle itself:
@@ -178,6 +175,30 @@ async fn worker(app: AppHandle, mut rx: mpsc::UnboundedReceiver<Command>) {
             }
         }
     }
+}
+
+async fn run_start(app: AppHandle, pending: crate::audio_capture::PendingStart, press: u64) {
+    if let Err(e) = crate::audio_capture::start_recording(app.clone(), pending).await {
+        // `start_recording` has traced `capture.start_failed`. The pill is
+        // for this press only: a start that fails after a newer press began
+        // must not show its error over that one.
+        if serving(&app, press) {
+            emit_error(&app, &start_error_key(&e), Some(&e));
+        }
+        return_to_idle(&app, press);
+    }
+}
+
+/// Whether the state machine is still serving `press`.
+fn serving(app: &AppHandle, press: u64) -> bool {
+    let Some(state) = app.try_state::<std::sync::Mutex<crate::state::AppState>>() else {
+        return false;
+    };
+    let guard = match state.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.press == press
 }
 
 /// Which message the pill shows for a failed start. `audio_capture` returns
@@ -226,8 +247,11 @@ fn return_to_idle(app: &AppHandle, press: u64) {
         guard.set_state(crate::state::RecordingState::Idle, app);
     }
     // Outside the AppState lock: the tray call waits for the main thread, and
-    // hotkey presses arriving meanwhile would be dropped (see `tray.rs`).
-    crate::tray::set_recording_icon(app, false);
+    // hotkey presses arriving meanwhile would be dropped (see `tray.rs`). A
+    // press that began since has set the recording icon: leave it.
+    if !crate::state::recording_in_progress() {
+        crate::tray::set_recording_icon(app, false);
+    }
 }
 
 #[cfg(test)]

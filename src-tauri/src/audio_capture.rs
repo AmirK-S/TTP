@@ -540,7 +540,7 @@ mod rms_tests {
 pub async fn start_recording<R: tauri::Runtime>(
     app: AppHandle<R>,
     pending: PendingStart,
-) -> Result<StartOutcome, String> {
+) -> Result<(), String> {
     let result = start_recording_inner(app, pending).await;
     if let Err(ref e) = result {
         log_error(&format!("[AudioCapture] start_recording failed: {}", e));
@@ -560,31 +560,19 @@ pub async fn start_recording<R: tauri::Runtime>(
 pub(crate) struct PendingStart {
     ticket: crate::capture_arbiter::StartTicket,
     press: u64,
+    // Released by the publish decision itself (`publish_and_end`), or here.
     _guard: StartingGuard,
 }
 
 pub(crate) fn register_start(press: u64) -> PendingStart {
-    PendingStart {
-        ticket: crate::capture_arbiter::ARBITER.begin_start(),
-        press,
-        _guard: StartingGuard,
-    }
-}
-
-/// How a start that did not fail ended.
-#[derive(Debug, PartialEq)]
-pub(crate) enum StartOutcome {
-    /// The capture is published; the next stop collects it.
-    Live,
-    /// The stream was built too late for its press and closed at once
-    /// (`capture.orphan_prevented`). Nothing to stop.
-    Refused,
+    let ticket = crate::capture_arbiter::ARBITER.begin_start_for(press);
+    PendingStart { ticket, press, _guard: StartingGuard { ticket, armed: true } }
 }
 
 async fn start_recording_inner<R: tauri::Runtime>(
     app: AppHandle<R>,
-    pending: PendingStart,
-) -> Result<StartOutcome, String> {
+    mut pending: PendingStart,
+) -> Result<(), String> {
     // Released on every exit path below — including the nine `?` ones — when
     // `pending` drops, so a failed start can never wedge a subsequent stop.
     // The ticket carries the generation of the press this start belongs to.
@@ -830,17 +818,21 @@ async fn start_recording_inner<R: tauri::Runtime>(
     //    answer cannot be overtaken by the `take()` in `stop_recording_inner`
     //    between deciding and acting.
     let mut state = STATE.lock().map_err(|e| format!("state lock poisoned: {}", e))?;
-    if let crate::capture_arbiter::Publish::Refuse(reason) =
-        crate::capture_arbiter::ARBITER.try_publish(ticket)
-    {
+    let decision = crate::capture_arbiter::ARBITER.publish_and_end(ticket);
+    pending._guard.armed = false;
+    if let crate::capture_arbiter::Publish::Refuse(reason) = decision {
         drop(state);
         // The stream is already playing. Dropping it closes the callback —
         // this is the microphone going off, and it must happen before we
         // return.
         drop(stream);
         crate::mic_release::verify_after_drop("orphan_prevented");
-        reset_rms();
-        disarm_dead_input_watch();
+        // Superseded: a newer press's capture may be live by now, and the
+        // level meter and dead-input watch are its.
+        if reason != crate::capture_arbiter::Refusal::Superseded {
+            reset_rms();
+            disarm_dead_input_watch();
+        }
         if let Ok(mut w) = writer_handle.lock() {
             if let Some(writer) = w.take() {
                 let _ = writer.finalize();
@@ -875,7 +867,7 @@ async fn start_recording_inner<R: tauri::Runtime>(
         // above is the record, and it names the reason, the device and how
         // long the start took. What is deliberately unchanged is the user's
         // experience of an abandoned press.
-        return Ok(StartOutcome::Refused);
+        return Ok(());
     }
     // Read the screen now, while the app the user is dictating into still has
     // focus. Its own thread: the key press never waits on a slow app.
@@ -892,7 +884,7 @@ async fn start_recording_inner<R: tauri::Runtime>(
         samples_per_sec,
         press,
     });
-    Ok(StartOutcome::Live)
+    Ok(())
 }
 
 /// Tells the arbiter the start has returned, however it returned.
@@ -900,11 +892,16 @@ async fn start_recording_inner<R: tauri::Runtime>(
 /// A plain call at the end of the function would be skipped by every `?` in
 /// it, and there are nine — leaving `stop_recording` waiting three seconds for
 /// a start that already failed.
-struct StartingGuard;
+struct StartingGuard {
+    ticket: crate::capture_arbiter::StartTicket,
+    armed: bool,
+}
 
 impl Drop for StartingGuard {
     fn drop(&mut self) {
-        crate::capture_arbiter::ARBITER.end_start();
+        if self.armed {
+            crate::capture_arbiter::ARBITER.end_start_of(self.ticket);
+        }
     }
 }
 
@@ -1035,18 +1032,6 @@ fn close_and_discard(capture: RecordingState, site: &'static str) -> Discarded {
     Discarded { samples, finalised, deleted }
 }
 
-/// Stop the active recording, finalise the WAV file, and return its path.
-///
-/// Returns `Err("Empty recording: ...")` if zero audio samples were captured
-/// (the WAV file is still finalised + path returned so callers can inspect /
-/// log it). The pipeline already has a second defense via `wav_duration_secs`
-/// — both layers stay so a bug in either still surfaces the right error.
-/// Stop the active recording and return the finalised WAV path.
-///
-/// Wrapper for the same reason as [`start_recording`]: an error here means a
-/// recording the user believes they made is gone, and "No recording in
-/// progress" in particular means the state machine and the input layer had
-/// already diverged.
 /// Close the live capture if it belongs to `press`, and discard its audio.
 ///
 /// For a stream that died under the user. The check and the take share one
@@ -1067,8 +1052,23 @@ pub(crate) fn abort_capture(press: u64) -> bool {
     true
 }
 
-pub async fn stop_recording() -> Result<PathBuf, String> {
-    let result = stop_recording_inner().await;
+/// Stop the active recording, finalise the WAV file, and return its path.
+///
+/// Returns `Err("Empty recording: ...")` if zero audio samples were captured
+/// (the WAV file is still finalised + path returned so callers can inspect /
+/// log it). The pipeline already has a second defense via `wav_duration_secs`
+/// — both layers stay so a bug in either still surfaces the right error.
+/// Stop the active recording and return the finalised WAV path.
+///
+/// Wrapper for the same reason as [`start_recording`]: an error here means a
+/// recording the user believes they made is gone, and "No recording in
+/// progress" in particular means the state machine and the input layer had
+/// already diverged.
+///
+/// `press` is the press being stopped: the stop waits for that press's start
+/// only, never for an older one that hung.
+pub async fn stop_recording(press: u64) -> Result<PathBuf, String> {
+    let result = stop_recording_inner(press).await;
     if let Err(ref e) = result {
         log_error(&format!("[AudioCapture] stop_recording failed: {}", e));
         crate::trace::event("capture.stop_failed", serde_json::json!({ "error": e }));
@@ -1076,49 +1076,20 @@ pub async fn stop_recording() -> Result<PathBuf, String> {
     result
 }
 
-async fn stop_recording_inner() -> Result<PathBuf, String> {
-    // Registered before the drain, not after it, so a start dispatched during
-    // the 400 ms below is already visible to the arbiter as "a stop is coming
-    // for you" rather than looking like an orphan.
+async fn stop_recording_inner(press: u64) -> Result<PathBuf, String> {
+    // Registered before any wait, so a capture published meanwhile is
+    // already visible to the arbiter as "a stop is coming for you" rather
+    // than looking like an orphan.
     let stopping = StoppingGuard::begin();
-
-    // Drain delay BEFORE touching STATE.
-    //
-    // WASAPI (Windows) and several CoreAudio drivers hold up to ~150 ms of
-    // captured input in an internal buffer between the hardware and the
-    // cpal callback. If we drop the stream immediately on key release that
-    // trailing buffer is discarded — surfaces as the user's last syllable
-    // being chopped off (reported by a v3.1.3-1 Windows user).
-    //
-    // We sleep here, BEFORE we acquire STATE or take ownership of the
-    // RecordingState, so the cpal callback continues running against the
-    // still-live stream during the drain — every late sample gets written
-    // to the shared WavWriterHandle. After 200 ms we tear down. Putting
-    // the .await at the top also keeps the future Send (a Stream / Mutex
-    // guard / RecordingState held across an .await is not Send-safe and
-    // makes the Tauri command macro fail to compile).
-    //
-    // Adaptive since 2026-09-15: wait until the samples cover the moment of
-    // release, capped at the old 400 ms (see `drain_complete`). Only a clone
-    // of the counter is taken from STATE, and the guard is gone before the
-    // first `.await`. A capture not published yet gets the full drain.
     let released_at = std::time::Instant::now();
-    let clock = STATE.lock().ok().and_then(|s| {
-        s.as_ref().map(|r| (r.samples_written.clone(), released_at.saturating_duration_since(r.started_at), r.samples_per_sec))
-    });
-    let drain_max = std::time::Duration::from_millis(DRAIN_MAX_MS);
-    loop {
-        let done = clock.as_ref().is_some_and(|(samples, captured_for, per_sec)| {
-            drain_complete(samples.load(Ordering::Relaxed), *captured_for, *per_sec)
-        });
-        if done || released_at.elapsed() >= drain_max {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(DRAIN_POLL_MS)).await;
-    }
-    let drain_ms = released_at.elapsed().as_millis() as u64;
 
-    // Let any in-flight start finish publishing before we look for it.
+    // Let this press's start finish publishing before we look for it.
+    //
+    // Before the drain since 2026-12: the start now runs on its own thread
+    // and can publish after the release, and the drain below needs the
+    // capture's clock to know how much audio is still due. Read before the
+    // start published, there was no clock and a tap always paid the full
+    // 400 ms.
     //
     // Without this a short tap races: stop takes STATE while start is still
     // building the stream, finds nothing, reports "No recording in progress",
@@ -1130,10 +1101,10 @@ async fn stop_recording_inner() -> Result<PathBuf, String> {
     // it cannot see a start that has not begun, and it gives up after
     // START_SETTLE_TIMEOUT_MS. `capture_arbiter::try_publish` is what makes
     // the leak impossible; this is what makes the good outcome likely.
-    if crate::capture_arbiter::ARBITER.start_in_flight() {
+    if crate::capture_arbiter::ARBITER.start_in_flight_for(press) {
         let waited_from = std::time::Instant::now();
         let mut timed_out = false;
-        while crate::capture_arbiter::ARBITER.start_in_flight() {
+        while crate::capture_arbiter::ARBITER.start_in_flight_for(press) {
             if waited_from.elapsed() >= std::time::Duration::from_millis(START_SETTLE_TIMEOUT_MS) {
                 timed_out = true;
                 break;
@@ -1154,6 +1125,42 @@ async fn stop_recording_inner() -> Result<PathBuf, String> {
             serde_json::json!({ "ms": waited_ms, "timed_out": timed_out }),
         );
     }
+
+    // Drain delay BEFORE taking the capture out of STATE.
+    //
+    // WASAPI (Windows) and several CoreAudio drivers hold up to ~150 ms of
+    // captured input in an internal buffer between the hardware and the
+    // cpal callback. If we drop the stream immediately on key release that
+    // trailing buffer is discarded — surfaces as the user's last syllable
+    // being chopped off (reported by a v3.1.3-1 Windows user).
+    //
+    // We sleep here, BEFORE we acquire STATE or take ownership of the
+    // RecordingState, so the cpal callback continues running against the
+    // still-live stream during the drain — every late sample gets written
+    // to the shared WavWriterHandle. After 200 ms we tear down. Putting
+    // the .await at the top also keeps the future Send (a Stream / Mutex
+    // guard / RecordingState held across an .await is not Send-safe and
+    // makes the Tauri command macro fail to compile).
+    //
+    // Adaptive since 2026-09-15: wait until the samples cover the moment of
+    // release, capped at the old 400 ms (see `drain_complete`). Only a clone
+    // of the counter is taken from STATE, and the guard is gone before the
+    // first `.await`. With no capture published by now (its start failed,
+    // was refused or is still hung) there is nothing to drain.
+    let clock = STATE.lock().ok().and_then(|s| {
+        s.as_ref().map(|r| (r.samples_written.clone(), released_at.saturating_duration_since(r.started_at), r.samples_per_sec))
+    });
+    let drain_max = std::time::Duration::from_millis(DRAIN_MAX_MS);
+    loop {
+        let done = clock.as_ref().map_or(true, |(samples, captured_for, per_sec)| {
+            drain_complete(samples.load(Ordering::Relaxed), *captured_for, *per_sec)
+        });
+        if done || released_at.elapsed() >= drain_max {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(DRAIN_POLL_MS)).await;
+    }
+    let drain_ms = released_at.elapsed().as_millis() as u64;
 
     let mut state_guard = STATE.lock().map_err(|e| format!("state lock poisoned: {}", e))?;
     let state = state_guard

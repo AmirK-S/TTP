@@ -126,8 +126,7 @@ impl AppState {
                 // Recording transition is not a second press and must not
                 // supersede a start that is already in flight for the first.
                 if old_state != RecordingState::Recording {
-                    crate::capture_arbiter::ARBITER.user_wants_capture();
-                    self.press = self.press.wrapping_add(1);
+                    self.press = crate::capture_arbiter::ARBITER.user_wants_capture();
                 }
                 if self.recording_started_at.is_none() {
                     self.recording_started_at = Some(Instant::now());
