@@ -3310,7 +3310,13 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
     let whisper_start = std::time::Instant::now();
 
     let (raw_text, detected_lang) = match transcribe_audio_detailed(&api_key, transcription_path, whisper_prompt.as_deref(), whisper_lang).await {
-        Ok(t) => (t.text, t.language),
+        Ok(t) => {
+            // Groq takes this key from this network right now: the moment to
+            // send again what it refused earlier. Delivery waits for ten
+            // seconds of quiet, so it does not land in this dictation's paste.
+            super::refused::retry_later(app, "groq_ok", Duration::ZERO);
+            (t.text, t.language)
+        }
         Err(e) => {
             // AUDI-02: Do NOT delete the original audio on API failure.
             // The backup (and original) remain on disk so the user can inspect or retry.
@@ -3324,13 +3330,26 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             // so the trace can split the catch-all "api_error" bucket by code.
             let (error_category, status_code) = classify_transcription_error(&e);
 
+            // Keep a copy of what was sent, so TTP can send it again on its
+            // own and hand the words back. Before this, the only copy was the
+            // backup, which nothing reads and the sweep deletes after a day.
+            // See `refused.rs`.
+            let kept = super::refused::retryable(error_category)
+                && super::refused::keep(app, &trace, transcription_path, whisper_lang, error_category, status_code);
+            if kept {
+                super::refused::retry_later(app, "refused", super::refused::FIRST_RETRY_DELAY);
+            }
+
             // User-facing translation key + optional interpolation params,
             // based on error category. The frontend resolves the key into
-            // localized pill text via i18next.
-            let (user_key, user_params) = match error_category {
-                "rate_limited" => ("error.transcription_rate_limited", None),
-                "invalid_api_key" => ("error.transcription_invalid_key", None),
-                "too_long" => ("error.transcription_too_long", None),
+            // localized pill text via i18next. A kept dictation says so: the
+            // user has nothing to redo, except fix the key when it is the key.
+            let (user_key, user_params) = match (error_category, kept) {
+                ("invalid_api_key", true) => ("error.transcription_invalid_key_kept", None),
+                ("invalid_api_key", false) => ("error.transcription_invalid_key", None),
+                (_, true) => ("error.transcription_kept", None),
+                ("rate_limited", false) => ("error.transcription_rate_limited", None),
+                ("too_long", false) => ("error.transcription_too_long", None),
                 _ => (
                     "error.transcription_generic",
                     Some(serde_json::json!({ "error": e.clone() })),
@@ -3338,13 +3357,19 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             };
 
             emit_progress(app, "error", user_key, user_params);
-            notify(app, &crate::i18n::tr("notification.transcriptionFailed"));
+            let notification_key = if kept {
+                "notification.transcriptionKept"
+            } else {
+                "notification.transcriptionFailed"
+            };
+            notify(app, &crate::i18n::tr(notification_key));
             trace.abort(
                 "whisper_error",
                 serde_json::json!({
                     "error_category": error_category,
                     "status_code": status_code,
                     "whisper_ms": whisper_start.elapsed().as_millis() as u64,
+                    "kept": kept,
                 }),
             );
             set_state(app, RecordingState::Idle);

@@ -27,8 +27,10 @@
     "no_api_key": "No Groq API key configured",
     "transcription_rate_limited": "Groq is throttling. Wait a few seconds and try again.",
     "transcription_invalid_key": "Groq key looks invalid. Check Settings → Transcription.",
+    "transcription_invalid_key_kept": "Groq key looks invalid. Check Settings → Transcription. TTP kept your dictation.",
     "transcription_too_long": "Recording too long. Try a shorter one.",
     "transcription_generic": "Transcription failed: {{error}}",
+    "transcription_kept": "Groq didn't take this dictation. TTP kept it and will send it again on its own.",
     "no_speech": "Didn't catch anything. Mic muted?",
     "filtered_not_speech": "What came back was filler, not speech. Nothing pasted — the audio is kept for a day.",
     "polish_unavailable": "Polish unavailable. Pasting raw text.",
@@ -86,6 +88,7 @@
     "selfUpdated": "TTP updated itself to v{{version}}. What's new is waiting in Settings.",
     "recordingTooLong": "Recording too long. Max ~14 minutes.",
     "transcriptionFailed": "Transcription failed",
+    "transcriptionKept": "Transcription failed. TTP kept the recording and will send it again on its own.",
     "noSpeech": "Didn't catch anything",
     "recordingEmpty": "Mic captured no audio. Check permission.",
     "polishUnavailable": "AI Polish keeps failing. Your transcriptions are being pasted unpolished — check your Groq key's model access.",
@@ -95,7 +98,9 @@
     "accessibilityRegrantTitle": "TTP · Re-grant Accessibility",
     "accessibilityRegrantBody": "After update: open System Settings → Accessibility, remove TTP (−), then re-add it (+) and select TTP.",
     "dictationRecoveredHistory": "TTP closed before a dictation finished. Your text is in History.",
-    "dictationRecoveredClipboard": "TTP closed before a dictation finished. Your text is on the clipboard, ready to paste."
+    "dictationRecoveredClipboard": "TTP closed before a dictation finished. Your text is on the clipboard, ready to paste.",
+    "dictationRetriedHistory": "A dictation Groq had refused went through. Your text is in History.",
+    "dictationRetriedClipboard": "A dictation Groq had refused went through. Your text is on the clipboard, ready to paste."
   },
   "dialog": {
     "clearDictionary": {

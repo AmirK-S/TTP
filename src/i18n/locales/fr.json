@@ -27,8 +27,10 @@
     "no_api_key": "Aucune clé API Groq configurée",
     "transcription_rate_limited": "Groq te limite. Attends quelques secondes et réessaie.",
     "transcription_invalid_key": "Clé API Groq invalide. Vérifie dans Paramètres → Transcription.",
+    "transcription_invalid_key_kept": "Clé API Groq invalide. Vérifie dans Paramètres → Transcription. TTP garde ta dictée.",
     "transcription_too_long": "Enregistrement trop long. Fais-en un plus court.",
     "transcription_generic": "Échec de la transcription : {{error}}",
+    "transcription_kept": "Groq n'a pas pris cette dictée. TTP la garde et la renverra tout seul.",
     "no_speech": "Je n'ai rien capté. Micro coupé ?",
     "filtered_not_speech": "Ce qui est revenu était une phrase parasite, pas de la parole. Rien collé — l'audio est gardé un jour.",
     "polish_unavailable": "Correction indisponible. Je colle le texte brut.",
@@ -86,6 +88,7 @@
     "selfUpdated": "TTP s'est mis à jour en v{{version}}. Les nouveautés t'attendent dans les Réglages.",
     "recordingTooLong": "Enregistrement trop long. Max ~14 minutes.",
     "transcriptionFailed": "Échec de la transcription",
+    "transcriptionKept": "Échec de la transcription. TTP garde l'enregistrement et le renverra tout seul.",
     "noSpeech": "Je n'ai rien capté",
     "recordingEmpty": "Le micro n'a rien capté. Vérifie la permission.",
     "polishUnavailable": "L'amélioration IA échoue en boucle. Tes transcriptions sont collées sans amélioration — vérifie l'accès aux modèles de ta clé Groq.",
@@ -95,7 +98,9 @@
     "accessibilityRegrantTitle": "TTP · Réautoriser l'Accessibilité",
     "accessibilityRegrantBody": "Après mise à jour : ouvre Réglages Système → Accessibilité, retire TTP (−), puis rajoute-le (+) et sélectionne TTP.",
     "dictationRecoveredHistory": "TTP s'est fermé avant la fin d'une dictée. Ton texte est dans l'historique.",
-    "dictationRecoveredClipboard": "TTP s'est fermé avant la fin d'une dictée. Ton texte est dans le presse-papiers, prêt à être collé."
+    "dictationRecoveredClipboard": "TTP s'est fermé avant la fin d'une dictée. Ton texte est dans le presse-papiers, prêt à être collé.",
+    "dictationRetriedHistory": "Une dictée que Groq avait refusée est passée. Ton texte est dans l'historique.",
+    "dictationRetriedClipboard": "Une dictée que Groq avait refusée est passée. Ton texte est dans le presse-papiers, prêt à être collé."
   },
   "dialog": {
     "clearDictionary": {
