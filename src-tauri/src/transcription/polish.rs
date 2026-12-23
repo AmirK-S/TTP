@@ -447,6 +447,14 @@ fn plan_retry(
     }
 }
 
+/// Whether a failed polish call is Groq saying the completion budget ran out
+/// before the model produced valid JSON (`json_validate_failed`, with
+/// `failed_generation` naming max completion tokens). A larger budget fixes
+/// it; nothing else in the 4xx family does.
+fn completion_budget_exhausted(status: u16, body: &str) -> bool {
+    status == 400 && body.contains("json_validate_failed") && body.contains("max completion tokens")
+}
+
 /// Put the retry decision on a `polish.attempt` event.
 ///
 /// Before this, fifty-four consecutive rate-limited attempts wrote the same
@@ -520,7 +528,7 @@ pub async fn polish_text_with_context(
     };
     let client = shared_http();
 
-    let request_body = ChatRequest {
+    let mut request_body = ChatRequest {
         model: MODEL.to_string(),
         messages: vec![
             ChatMessage {
@@ -549,6 +557,8 @@ pub async fn polish_text_with_context(
     // from one that fired blind, which the old `polish.attempt` was not.
     let mut waited_total_ms: u64 = 0;
     let mut waited_before_attempt_ms: u64 = 0;
+    // Whether this call already retried with a larger completion budget.
+    let mut budget_doubled = false;
     for attempt in 0..MAX_RETRIES {
         let attempts_left = MAX_RETRIES - attempt - 1;
 
@@ -629,6 +639,33 @@ pub async fn polish_text_with_context(
                     // `rate_limited` from `invalid_api_key`.
                     last_error = format!("Polish API error: {} - {}", status, error_body);
                     log_error(&last_error);
+
+                    // The model ran out of completion tokens while still
+                    // reasoning, before writing the JSON. Seen 20 times in
+                    // ttp.log, always on dictations of 385 to 1016 chars: the
+                    // reasoning headroom is a guess and sometimes too small.
+                    // One retry with twice the budget, at once; the guards
+                    // downstream still reject anything that is not a polish.
+                    if !budget_doubled && attempts_left > 0 && completion_budget_exhausted(status_code, &error_body) {
+                        budget_doubled = true;
+                        request_body.max_completion_tokens =
+                            request_body.max_completion_tokens.saturating_mul(2);
+                        crate::trace::event(
+                            "polish.attempt",
+                            serde_json::json!({
+                                "n": attempt + 1,
+                                "status": status_code,
+                                "ms": attempt_ms(),
+                                "model": MODEL,
+                                "waited_ms": waited_before_attempt_ms,
+                                "decision": "retry",
+                                "reason": "budget_exhausted",
+                                "max_completion_tokens": request_body.max_completion_tokens,
+                            }),
+                        );
+                        waited_before_attempt_ms = 0;
+                        continue;
+                    }
 
                     let guidance = retry_guidance(&headers, &error_body);
                     let plan = plan_retry(
@@ -982,6 +1019,18 @@ mod tests {
             plan_retry(Some(429), 0, Some(7000), 0),
             RetryPlan::GiveUp { reason: "over_budget" }
         );
+    }
+
+    #[test]
+    fn a_reasoning_budget_overrun_is_recognised_and_nothing_else_is() {
+        let real = r#"{"error":{"message":"Failed to generate JSON. Please adjust your prompt. See 'failed_generation' for more details.","type":"invalid_request_error","code":"json_validate_failed","failed_generation":"max completion tokens reached before generating a valid document"}}"#;
+        assert!(completion_budget_exhausted(400, real));
+        // Same code, but the model wrote something invalid: a bigger budget
+        // would not help, so it stays terminal.
+        let invalid = r#"{"error":{"message":"Failed to generate JSON.","type":"invalid_request_error","code":"json_validate_failed","failed_generation":""}}"#;
+        assert!(!completion_budget_exhausted(400, invalid));
+        assert!(!completion_budget_exhausted(401, real));
+        assert!(!completion_budget_exhausted(429, real));
     }
 
     #[test]

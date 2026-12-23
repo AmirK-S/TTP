@@ -220,8 +220,10 @@ pub fn restore_write_failures(n: u64) {
 /// the live file and the rotated one. That pairing is the signature, and it
 /// only has one cause:
 ///
-///     A-payload  B-payload  A-newline  B-newline
-///     └──────── one physical line ───┘ └ blank ┘
+/// ```text
+/// A-payload  B-payload  A-newline  B-newline
+/// └──────── one physical line ───┘ └ blank ┘
+/// ```
 ///
 /// Moving the trace onto a single writer thread (commit e9449e0) serialises
 /// the trace's own callers *within this process*. It does not serialise a

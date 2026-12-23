@@ -18,7 +18,7 @@ Onboarding, FloatingBar pill) plus an invisible host that runs the updater.
             │            React (windows + hooks)               │
             │  Settings · Onboarding · FloatingBar             │
             │                                                  │
-            │  hooks/useRecordingControl ◀── recording-state-* │
+            │  windows/FloatingBar       ◀── recording-state-* │
             │  hooks/useTranscription    ◀── transcription-*   │
             │  hooks/useUpdater          ◀── update-progress   │
             │  stores/settings-store     ◀── settings-changed  │

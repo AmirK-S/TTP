@@ -17,20 +17,12 @@ use crate::paste::{probe_accessibility, reset_accessibility_tcc};
 // Pill stays visible - no hide needed
 use crate::settings::get_settings;
 use crate::state::{AppState, RecordingState};
-use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
-use std::num::NonZeroU32;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::time::Duration;
 use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::time::sleep;
-
-/// Global rate limiter for `process_audio`: 20 transcriptions per 60s (sliding window via GCRA).
-/// Sized to never trip a power user transcribing rapidly while still capping a runaway
-/// frontend loop in the seconds it would take to notice.
-static PROCESS_AUDIO_LIMITER: OnceLock<DefaultDirectRateLimiter> = OnceLock::new();
 
 /// Consecutive polish failures, reset by the first success.
 static POLISH_CONSECUTIVE_FAILURES: std::sync::atomic::AtomicU32 =
@@ -382,8 +374,21 @@ fn notify(app: &AppHandle, message: &str) {
 
 /// Whether the pipeline may move the state machine from `current` to `target`.
 /// Split out of `set_state` so the rule is testable without an `AppHandle`.
-fn pipeline_may_transition(current: &RecordingState, target: &RecordingState) -> bool {
-    !(*target == RecordingState::Idle && *current == RecordingState::Recording)
+///
+/// `serving` is the press the state machine serves now, `own` the press this
+/// dictation belongs to (`capture_driver::dictation_press`, `None` when not
+/// known). Since 2026-12 the next press can be released, and be in
+/// Processing, before this dictation's last Idle: that Idle must not end it.
+fn pipeline_may_transition(
+    current: &RecordingState,
+    target: &RecordingState,
+    serving: u64,
+    own: Option<u64>,
+) -> bool {
+    if *target != RecordingState::Idle || *current == RecordingState::Idle {
+        return true;
+    }
+    *current != RecordingState::Recording && own.map_or(true, |p| p == serving)
 }
 
 /// Set the app state from the pipeline (updates frontend via event).
@@ -411,11 +416,14 @@ fn set_state(app: &AppHandle, state: RecordingState) {
         );
         return;
     };
-    if !pipeline_may_transition(&guard.recording_state, &state) {
-        crate::trace::event(
-            "state.idle_skipped",
-            serde_json::json!({ "reason": "newer_recording_in_progress" }),
-        );
+    let own = crate::capture_driver::dictation_press();
+    if !pipeline_may_transition(&guard.recording_state, &state, guard.press, own) {
+        let reason = if guard.recording_state == RecordingState::Recording {
+            "newer_recording_in_progress"
+        } else {
+            "newer_press_processing"
+        };
+        crate::trace::event("state.idle_skipped", serde_json::json!({ "reason": reason }));
         return;
     }
     guard.set_state(state, app);
@@ -3421,6 +3429,14 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
         return Err("No speech detected".to_string());
     }
 
+    // Whisper has answered, and until this dictation finishes its words exist
+    // nowhere else: on 2026-12-07 a 287-second dictation (`0009-9b68`) died
+    // with its process during polish. From here they are also on disk, and the
+    // next launch recovers them if this function never reaches its end. Every
+    // exit below deletes the file, except `clipboard_write_failed`. See
+    // `pending.rs`.
+    let pending = super::pending::PendingFile::begin(app, &trace, &raw_text);
+
     // Filter out dictionary-induced hallucinations: if the entire transcription
     // is just 1-2 words that all appear in the dictionary, Whisper likely
     // hallucinated a glossary word on silence rather than transcribing real
@@ -3468,6 +3484,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             // this is a branch that decides they said nothing. It is reclaimed
             // by `sweep_stale_audio` after 24 h like every other backup.
             emit_progress(app, "error", "error.filtered_not_speech", None);
+            if let Some(p) = &pending {
+                p.finish(&trace);
+            }
             trace.abort(
                 "glossary_ghost",
                 serde_json::json!({
@@ -3523,6 +3542,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             // this is a branch that decides they said nothing. It is reclaimed
             // by `sweep_stale_audio` after 24 h like every other backup.
             emit_progress(app, "error", "error.filtered_not_speech", None);
+            if let Some(p) = &pending {
+                p.finish(&trace);
+            }
             trace.abort(
                 "prompt_introducer_leak",
                 serde_json::json!({
@@ -3588,6 +3610,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
         // The single most opaque drop in the pipeline: Whisper returned real
         // characters and we deleted all of them. The `whisper.response` line
         // above holds what was dropped (text included when diagnostics are on).
+        if let Some(p) = &pending {
+            p.finish(&trace);
+        }
         trace.abort(
             "hallucination",
             serde_json::json!({
@@ -3886,6 +3911,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             "entries": crate::dictionary::store::get_dictionary().len(),
         }),
     );
+    if let Some(p) = &pending {
+        p.final_text_known(&trace, &final_text);
+    }
 
     // Dictating right after a word ("Bonjour|") would otherwise paste as
     // "Bonjourje voulais". Only when the paste still goes to the app the
@@ -3919,6 +3947,9 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
         // not even on the clipboard. This return wrote nothing to the trace,
         // so the dictation simply stopped mid-timeline with no finish line.
         trace.timed("clipboard.write", &clip_span, serde_json::json!({ "ok": false }));
+        // The pending file is kept on purpose, the one exit that does: the
+        // text reached neither the app, the clipboard nor history, so it is
+        // the only copy left, and the next launch recovers it.
         trace.abort("clipboard_write_failed", serde_json::json!({ "error": e.clone() }));
         emit_progress(app, "error", "error.clipboard_write_failed", None);
         notify(app, &crate::i18n::tr("notification.clipboardFailed"));
@@ -4063,7 +4094,14 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
                 // Direct typing walks the string one synthetic keystroke at a
                 // time, so this scales with the transcription. `paste.decision`
                 // records the strategy; this records what the strategy cost.
-                trace.timed("paste.result", &paste_span, serde_json::json!({ "ok": true }));
+                let mut result = serde_json::json!({ "ok": true });
+                if let Some(typed) = crate::paste::last_typing_stats().filter(|_| use_direct_typing) {
+                    result["chunks"] = typed.chunks.into();
+                    result["inject_ms"] = typed.inject_ms.into();
+                    result["pauses"] = typed.pauses.into();
+                    result["pause_ms"] = typed.pause_ms.into();
+                }
+                trace.timed("paste.result", &paste_span, result);
 
                 // Modifier bits still held when the events went out. This used
                 // to be written by the injection itself through the standalone
@@ -4327,6 +4365,11 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
     if let Some(ref bp) = backup_path {
         super::backup::remove_backup(bp);
     }
+    // The text is in the app or on the clipboard, and in history when that is
+    // on: the pending copy has done its job.
+    if let Some(p) = &pending {
+        p.finish(&trace);
+    }
     trace.stage("files.cleaned", serde_json::Value::Null);
 
     // Re-read: the verifier may have concluded during the bookkeeping above.
@@ -4532,8 +4575,19 @@ fn spawn_paste_verification(
         // the field, and say so plainly if we cannot.
         let mut repair: Option<serde_json::Value> = None;
         if let (Some((landed, range)), Some(settled)) = (&stable_partial, &after) {
-            let outcome = repair_partial_landing(&expected_text, &focused_before, settled, *range, target_app.as_deref()).await;
-            verification = if outcome == "repaired" || outcome == "late_complete" {
+            let mut notes = serde_json::json!({});
+            let outcome = repair_partial_landing(
+                &expected_text,
+                landed,
+                &focused_before,
+                settled,
+                *range,
+                target_app.as_deref(),
+                input_mark,
+                &mut notes,
+            )
+            .await;
+            verification = if matches!(outcome, "repaired" | "repaired_suffix" | "late_complete") {
                 crate::paste::Verification {
                     verdict: crate::paste::PasteVerdict::Observed,
                     evidence: "text",
@@ -4554,6 +4608,9 @@ fn spawn_paste_verification(
             });
             if crate::trace::verbose_enabled() {
                 fields["landed"] = serde_json::Value::String(landed.clone());
+            }
+            if let (Some(map), serde_json::Value::Object(extra)) = (fields.as_object_mut(), notes) {
+                map.extend(extra);
             }
             repair = Some(fields);
         }
@@ -4638,19 +4695,24 @@ fn spawn_paste_verification(
 
 /// Replace a partial landing with the text, once, if it is still ours to fix.
 ///
-/// Returns the trace slug: `repaired`, `late_complete` (the field finished
-/// filling on its own), `repair_failed`, or `skipped_<why>`.
+/// Returns the trace slug: `repaired`, `repaired_suffix` (only the missing end
+/// was typed), `late_complete` (the field finished filling on its own),
+/// `repair_failed`, or `skipped_<why>`; `notes` gets the suffix fields.
 /// Every guard is a way the field could now hold something that is not ours:
-/// the user moved to another app, started the next dictation, or edited (or
-/// sent) the message. In each case the scraps stay, the clipboard gets the
-/// text, and the pill says so — retyping over somebody's edit would be worse
-/// than the bug.
+/// the user moved to another app, started the next dictation, edited the
+/// message, or pressed Return on it. In each case the scraps stay, the
+/// clipboard gets the text, and the pill says so — retyping over somebody's
+/// edit would be worse than the bug.
+#[allow(clippy::too_many_arguments)]
 async fn repair_partial_landing(
     expected: &str,
+    landed: &str,
     before: &FocusSnapshot,
     settled: &FocusSnapshot,
     range: (usize, usize),
     target_app: Option<&str>,
+    input_mark: crate::paste::input_marks::InputMark,
+    notes: &mut serde_json::Value,
 ) -> &'static str {
     if crate::state::recording_in_progress() {
         return "skipped_recording";
@@ -4669,6 +4731,30 @@ async fn repair_partial_landing(
         }
         return "skipped_field_changed";
     }
+    // Field unchanged, but a chat app busy enough to drop our keystrokes can
+    // still be about to send on that Return. Typing now would race it.
+    if input_mark.user_returned() {
+        return "skipped_user_return";
+    }
+
+    // The start of the text arrived and the caret sits right after it: type
+    // the rest there. No selection to set and confirm, which is the step that
+    // gave up on three of the five refused repairs (Nov–Dec 2026).
+    if let Some(suffix) = crate::paste::missing_suffix(expected, landed) {
+        let end = range.0 + range.1;
+        let caret = tauri::async_runtime::spawn_blocking(crate::paste::focused_selection).await.ok().flatten();
+        if caret == Some((end, 0)) {
+            notes["suffix_chars"] = suffix.chars().count().into();
+            let text = suffix.to_string();
+            let typed = matches!(tauri::async_runtime::spawn_blocking(move || simulate_typing(&text)).await, Ok(Ok(())));
+            return if typed && reads_complete(expected, before).await { "repaired_suffix" } else { "repair_failed" };
+        }
+        // Not certain where the caret is: the selecting repair below confirms
+        // its own range, so it still gets its chance.
+        notes["suffix_skipped"] = if caret.is_some() { "caret_elsewhere" } else { "caret_unreadable" }.into();
+        notes["caret"] = caret.map_or(serde_json::Value::Null, |(at, len)| serde_json::json!([at, len]));
+    }
+
     let selected = tauri::async_runtime::spawn_blocking(move || crate::paste::select_focused_range(range.0, range.1))
         .await
         .unwrap_or(Err("join_failed"));
@@ -4684,116 +4770,54 @@ async fn repair_partial_landing(
         Ok(Ok(())) => {}
         _ => return "repair_failed",
     }
+    if reads_complete(expected, before).await {
+        "repaired"
+    } else {
+        "repair_failed"
+    }
+}
+
+/// Re-read the field until it holds the whole text, for as long as the
+/// verifier itself waits. False when it never does, or `before` had no text.
+async fn reads_complete(expected: &str, before: &FocusSnapshot) -> bool {
     let Some(before_text) = before.text.as_deref() else {
-        return "repair_failed";
+        return false;
     };
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_millis(PASTE_VERIFY_TIMEOUT_MS) {
         sleep(Duration::from_millis(PASTE_VERIFY_POLL_MS)).await;
         if let Some(now) = crate::paste::probe_focused_text().text {
             if crate::paste::assess(expected, before_text, &now) == crate::paste::Landing::Complete {
-                return "repaired";
+                return true;
             }
         }
     }
-    "repair_failed"
-}
-
-/// Tauri command to process a completed recording
-///
-/// Called by frontend after mic-recorder stops and returns the file path.
-/// Runs the full transcription pipeline asynchronously.
-#[tauri::command]
-pub async fn process_audio(app: AppHandle, audio_path: String) -> Result<String, String> {
-    // CRITICAL: every early-return Err MUST first reset state to Idle.
-    // process_audio is called when the recording state machine is already
-    // in Processing (set by shortcuts::stop_recording before stop_recording
-    // IPC returns the path to JS). If we Err out without resetting state,
-    // the app stays in Processing forever and ALL subsequent shortcut
-    // presses are no-ops (handle_shortcut_pressed only acts on Idle or
-    // Recording states). v3.1.0 user reported this exact stuck state after
-    // a Ctrl+Space double-tap on Windows: very short recording triggered an
-    // early-return path that bypassed the set_state in process_recording.
-    //
-    // The helper guarantees that every Err on the path between the start
-    // of this function and the call into process_recording flips state
-    // back to Idle and emits the user-facing error pill.
-    // Every one of these paths throws away audio the user has already
-    // spoken, before `process_recording` opens a trace — so without this the
-    // dictation simply vanishes between `capture.stop` and nothing at all.
-    let err_idle = |app: &AppHandle, key: &str| -> String {
-        crate::trace::event(
-            "dictation.rejected",
-            serde_json::json!({ "reason": key }),
-        );
-        crate::logging::log_warn(&format!(
-            "[Pipeline] Recording rejected before transcription: {}",
-            key
-        ));
-        emit_progress(app, "error", key, None);
-        set_state(app, RecordingState::Idle);
-        key.to_string()
-    };
-
-    let limiter = PROCESS_AUDIO_LIMITER.get_or_init(|| {
-        RateLimiter::direct(Quota::per_minute(NonZeroU32::new(20).unwrap()))
-    });
-    if limiter.check().is_err() {
-        // Return the translation key rather than a finished string — the
-        // frontend resolves it via i18next so the toast/pill matches the
-        // user's selected language.
-        return Err(err_idle(&app, "error.rate_limit_exceeded"));
-    }
-
-    // SECURITY: confine `audio_path` to the app's recordings dir. Without this,
-    // a compromised renderer (XSS via an i18n string, malicious webview content,
-    // a future dev oversight) could pass any local path — `~/.ssh/id_ed25519`,
-    // `/etc/passwd`, a Keychain export — and we'd happily upload its bytes to
-    // Groq Whisper and surface the result back. Canonicalize both sides so
-    // symlinks, `..`, and `/var`↔`/private/var` (macOS) collapse before the
-    // prefix check.
-    //
-    // On Windows, `std::fs::canonicalize` returns paths with the `\\?\`
-    // extended-length prefix, so we canonicalize BOTH sides — comparing a
-    // bare path against a `\\?\C:\...` would otherwise wrongly reject every
-    // recording.
-    let recordings_dir = match crate::recording::get_recording_dir(&app) {
-        Ok(d) => d,
-        Err(_) => return Err(err_idle(&app, "error.audio_file_not_found")),
-    };
-    let recordings_canon = std::fs::canonicalize(&recordings_dir).unwrap_or(recordings_dir);
-    let audio_canon = match std::fs::canonicalize(&audio_path) {
-        Ok(c) => c,
-        Err(_) => return Err(err_idle(&app, "error.audio_file_not_found")),
-    };
-    if !audio_canon.starts_with(&recordings_canon) {
-        crate::logging::log_error(&format!(
-            "process_audio rejected out-of-tree path (canonical parent: {})",
-            audio_canon.parent().map(|p| p.display().to_string()).unwrap_or_default()
-        ));
-        return Err(err_idle(&app, "error.audio_file_not_found"));
-    }
-    // Pass the canonical path forward — downstream fs::remove_file calls now
-    // operate on a verified path, not the renderer-supplied string.
-    let audio_path_str = match audio_canon.to_str() {
-        Some(s) => s.to_string(),
-        None => return Err(err_idle(&app, "error.audio_file_not_found")),
-    };
-    process_recording(&app, audio_path_str).await
+    false
 }
 
 #[cfg(test)]
 mod pipeline_state_tests {
     use super::*;
 
+    use RecordingState::{Idle, Processing, Recording};
+
     #[test]
     fn a_finishing_dictation_does_not_end_a_newer_recording() {
-        assert!(!pipeline_may_transition(&RecordingState::Recording, &RecordingState::Idle));
+        assert!(!pipeline_may_transition(&Recording, &Idle, 8, Some(7)));
+        assert!(!pipeline_may_transition(&Recording, &Idle, 8, None));
     }
 
     #[test]
-    fn a_finishing_dictation_still_returns_processing_to_idle() {
-        assert!(pipeline_may_transition(&RecordingState::Processing, &RecordingState::Idle));
-        assert!(pipeline_may_transition(&RecordingState::Idle, &RecordingState::Idle));
+    fn a_finishing_dictation_still_returns_its_own_processing_to_idle() {
+        assert!(pipeline_may_transition(&Processing, &Idle, 7, Some(7)));
+        assert!(pipeline_may_transition(&Idle, &Idle, 8, Some(7)));
+        // Started outside the driver: the old rule.
+        assert!(pipeline_may_transition(&Processing, &Idle, 8, None));
+    }
+
+    #[test]
+    fn a_finishing_dictation_does_not_end_the_next_press_in_processing() {
+        // Press 8 was released while dictation 7 was still polishing.
+        assert!(!pipeline_may_transition(&Processing, &Idle, 8, Some(7)));
     }
 }

@@ -157,14 +157,26 @@ KNOWN_STAGES = {
     "tray.copy_last",
     # Once per launch: whether the Companion cosmetics are unlocked, and why.
     "cosmetics.state",
+    # The stages the dictation-loss invariants below key off. `dictation.
+    # recovered` and `app.exit` are written by the app's recovery path
+    # (recovered: trace_id, chars, age_s, to; exit: reason).
+    "paste.repair", "ui.recording.too_short", "recording.too_short",
+    "ui.recording.process_failed", "dictation.recovered", "app.exit",
+    # 2026-12: the microphone driven from Rust (capture_driver.rs) and the
+    # fallback when a device refuses its own default configuration.
+    "capture.start_slow", "capture.aborted", "capture.driver_lost",
+    "capture.config_refused", "capture.config_fallback",
+    "recording.process_failed",
+    # A pending transcript older than seven days, deleted unread at launch.
+    "pending.expired",
     # `audio.rms` below has no emitter left in the source and is kept on
     # purpose: it is the pre-`audio.signal` schema generation, 52 dictations
     # of it are in the corpus, and dropping it would list a stage the app once
     # wrote as one the analyser has never heard of.
 }
 
-# The four ways a live capture is closed. `capture.stop` is the healthy one;
-# the other three are the capture arbiter (`src-tauri/src/capture_arbiter.rs`)
+# The ways a live capture is closed. `capture.stop` is the healthy one;
+# `capture.start_failed` means no stream was ever live; the arbiter ones are the capture arbiter (`src-tauri/src/capture_arbiter.rs`)
 # closing a stream nobody is waiting for. A start refused by the arbiter still
 # emits `capture.start` first — the refusal happens after the stream is built —
 # so a check that only knows about `capture.stop` reports the arbiter *working*
@@ -172,8 +184,16 @@ KNOWN_STAGES = {
 # finding this analyser exists not to produce.
 CAPTURE_CLOSED_BY = {
     "capture.stop", "capture.stop_failed",
+    # A start that failed to build its stream (2026-12-05: "The requested
+    # stream configuration is not supported by the device") emitted
+    # `capture.start` first and then this. There is no stream to be left open;
+    # reading it as a microphone live for 101 minutes was a false positive.
+    "capture.start_failed",
     "capture.orphan_prevented", "capture.orphan_reclaimed",
     "capture.stale_dropped",
+    # 2026-12: a stream that died under the user is closed and discarded by
+    # `capture_driver` without a `capture.stop`.
+    "capture.aborted",
 }
 
 # The arbiter's two "I closed a stream" events. After either one the
@@ -250,6 +270,22 @@ LONG_SILENT_SECS = 5.0
 # between 0.20 s and 0.70 s.
 HANDOFF_TRIVIAL_SECS = 1.0
 
+# Audio shorter than this, dropped before dictation.start, is a stray tap.
+# The 29 `ui.recording.too_short` records in the corpus are all 0.2-0.6 s.
+HANDOFF_AUDIO_TRIVIAL_SECS = 0.5
+
+# How soon after a too_short guard a capture.start still counts as the capture
+# that the guard discarded.
+HANDOFF_SHORT_LEAD_SECS = 1.0
+
+# Stages that account for a capture.stop that never got a dictation.start.
+# `ui.recording.too_short` is the minimum-length guard saying so out loud;
+# `dictation.rejected` is the backend refusing, which
+# `dictation-rejected-after-capture` reports with its reason.
+HANDOFF_ACCOUNTED_BY = {
+    "ui.recording.too_short", "recording.too_short", "dictation.rejected",
+}
+
 # Below this, a "hallucination" verdict on a short take is plausible. Above it,
 # combined with a signal above the RMS floor, the filter deleted something that
 # looked like speech. 20 chars is roughly four words.
@@ -293,6 +329,26 @@ def invariant(iid: str, severity: str, title: str, why: str):
 
 
 # ---------------------------------------------------------------- helpers
+
+
+def _same_proc(a: Event, b: Event) -> bool:
+    """False only when both records name a writer and the names differ.
+
+    Records written before `proc` existed say nothing, and a check that read
+    that as "different process" would stop working on most of the corpus.
+    """
+    return not (a.proc and b.proc and a.proc != b.proc)
+
+
+def _audio_secs(stop: Event, start: Event | None) -> float | None:
+    """Seconds of audio a capture.stop delivered, from samples / rate."""
+    samples = stop.get("samples")
+    if not isinstance(samples, (int, float)):
+        return None
+    rate = start.get("rate") if start is not None else None
+    if not isinstance(rate, (int, float)) or rate <= 0:
+        rate = 48000
+    return samples / rate
 
 
 def _anchor(d: Dictation) -> int:
@@ -649,37 +705,79 @@ def check_start_missing(corpus: Corpus):
     "stop_recording -> process_audio handoff leaves capture.stop with no "
     "dictation.start after it. Audio was recorded and then vanished with no "
     "reason line. Scoped by event order, not by a time window, so a long "
-    "dictation is never mistaken for an orphan. Graded by how long the "
-    f"capture was held: under {HANDOFF_TRIVIAL_SECS}s is almost certainly a "
+    "dictation is never mistaken for an orphan. Graded by the audio "
+    f"delivered (samples / rate; held time when that is absent, under "
+    f"{HANDOFF_TRIVIAL_SECS}s): under {HANDOFF_AUDIO_TRIVIAL_SECS}s is almost certainly a "
     "stray tap being discarded by a minimum-length guard (a gap in the "
     "instrumentation, worth a line but not an incident); at or above it, a "
-    "real recording was lost with no reason recorded.",
+    "real recording was lost with no reason recorded. A capture.stop "
+    "followed (same process, before the next capture.start) by "
+    "ui.recording.too_short or dictation.rejected is accounted for and "
+    "not reported here: too_short is the guard speaking, and a rejection "
+    "is `dictation-rejected-after-capture`'s. This is also the check for "
+    "'capture.stop, then nothing' when the process died: a gap ending in "
+    "app.launched is reported here, as an error once the audio is at least "
+    f"{HANDOFF_AUDIO_TRIVIAL_SECS}s.",
 )
 def check_capture_handoff(corpus: Corpus):
     open_start: Event | None = None
+    last_short: Event | None = None
     for i, e in enumerate(corpus.events):
+        if e.stage in ("ui.recording.too_short", "recording.too_short"):
+            last_short = e
         if e.stage == "capture.start":
             open_start = e
         if e.stage != "capture.stop":
             continue
         held = ((e.ts - open_start.ts).total_seconds()
                 if open_start is not None else None)
-        sev = (WARN if held is not None and held < HANDOFF_TRIVIAL_SECS
-               else ERROR)
+        audio = _audio_secs(e, open_start)
+        # Grade on the audio actually delivered when the trace says how much:
+        # `held` includes stream start-up, which is not speech. A capture
+        # that delivered nothing to speak of is a stray tap whatever it held.
+        if audio is not None:
+            trivial = audio < HANDOFF_AUDIO_TRIVIAL_SECS
+        else:
+            trivial = held is not None and held < HANDOFF_TRIVIAL_SECS
+        # The guard can fire BEFORE the capture opens (the tap was judged too
+        # short on release, and the capture it raced then starts and stops):
+        # in the 2026-11 corpus every ui.recording.too_short precedes its
+        # capture.start by under 0.4 s. Trivial audio right behind one is the
+        # guard's own doing, not a lost recording.
+        if (trivial and last_short is not None and open_start is not None
+                and _same_proc(last_short, e)
+                and 0 <= (open_start.ts - last_short.ts).total_seconds()
+                <= HANDOFF_SHORT_LEAD_SECS):
+            continue
+        # Since 2026-12 `capture_driver` writes `recording.too_short` on the
+        # release, between this capture's start and its stop. Same verdict:
+        # the guard discarded it on purpose.
+        if (last_short is not None and open_start is not None
+                and _same_proc(last_short, e)
+                and open_start.ts <= last_short.ts <= e.ts):
+            continue
+        sev = WARN if trivial else ERROR
         held_s = f"{held:.2f}s" if held is not None else "unknown"
         for f in corpus.events[i + 1:]:
             if f.stage == "dictation.start":
                 break
+            if f.stage in HANDOFF_ACCOUNTED_BY and _same_proc(e, f):
+                # Somebody said why. Not a silent loss.
+                break
             if f.stage in ("capture.start", "app.launched"):
+                died = f.stage == "app.launched"
                 yield Finding(
                     "capture-handoff-missing", sev,
                     f"capture held {held_s} ({e.get('samples')} samples, "
                     f"{e.get('device')}) with no dictation.start before the "
-                    f"next {f.stage}",
+                    f"next {f.stage}"
+                    + (": the process died or was relaunched with the "
+                       "recording unprocessed" if died else ""),
                     ts=str(e.ts), index=e.index,
                     detail={"samples": e.get("samples"),
                             "device": e.get("device"),
                             "held_secs": held,
+                            "audio_secs": audio,
                             "terminated_by": f.stage},
                 )
                 break
@@ -690,7 +788,8 @@ def check_capture_handoff(corpus: Corpus):
                     f"capture held {held_s} ({e.get('samples')} samples) with "
                     f"no dictation.start before the end of the corpus",
                     ts=str(e.ts), index=e.index,
-                    detail={"samples": e.get("samples"), "held_secs": held},
+                    detail={"samples": e.get("samples"), "held_secs": held,
+                            "audio_secs": audio},
                 )
 
 
@@ -772,6 +871,145 @@ def check_stop_without_start(corpus: Corpus):
                     detail=dict(e.payload),
                 )
             open_start = False
+
+
+@invariant(
+    "dictation-rejected-after-capture", ERROR,
+    "A capture that held speech is not thrown away by dictation.rejected",
+    "A capture.stop with samples > 0 followed, in the same process and before "
+    "the next capture.start, by dictation.rejected and no dictation.start. "
+    "The user already spoke; the backend refused the dictation afterwards "
+    "(2026-12-15: error.rate_limit_exceeded, 3.7 s of audio, then "
+    "ui.recording.process_failed) and the audio went nowhere. Reports the "
+    "reason and the seconds of audio (samples / the matching capture.start's "
+    "rate, 48000 when absent). A refusal BEFORE any capture, which loses "
+    "nothing, is not this.",
+)
+def check_rejected_after_capture(corpus: Corpus):
+    open_start: Event | None = None
+    pending: tuple[Event, Event | None] | None = None
+    for e in corpus.events:
+        if e.stage == "capture.start":
+            open_start = e
+            pending = None
+        elif e.stage == "capture.stop":
+            samples = e.get("samples")
+            pending = ((e, open_start)
+                       if isinstance(samples, (int, float)) and samples > 0
+                       else None)
+        elif e.stage == "app.launched" or e.stage == "dictation.start":
+            pending = None
+        elif e.stage == "dictation.rejected" and pending is not None:
+            stop, start = pending
+            if not _same_proc(stop, e):
+                pending = None
+                continue
+            secs = _audio_secs(stop, start)
+            reason = e.get("reason")
+            yield Finding(
+                "dictation-rejected-after-capture", ERROR,
+                f"{secs:.1f}s of audio ({stop.get('samples')} samples) "
+                f"captured, then dictation.rejected ({reason}) with no "
+                f"dictation.start: the speech was thrown away",
+                ts=str(stop.ts), index=stop.index,
+                detail={"reason": reason, "audio_secs": round(secs, 2),
+                        "samples": stop.get("samples"),
+                        "rejected_at": str(e.ts)},
+            )
+            pending = None
+
+
+@invariant(
+    "transcript-lost-on-death", ERROR,
+    "A transcript the server returned survives the process dying",
+    "A dictation with whisper.response chars > 0 and no dictation.finish, "
+    "followed by an app.launched of a new process, with no dictation.recovered "
+    "carrying its trace id (field trace_id) before the next dictation starts. "
+    "The text existed and only the process's death lost it (2026-12-07: 3148 "
+    "chars returned, process gone 6 s later). A dictation that never reached "
+    "whisper.response, or that has a recovered line, is silent here. "
+    "dictation-finish-missing reports the same dictation as a pipeline gap; "
+    "this one says what was lost.",
+)
+def check_transcript_lost_on_death(corpus: Corpus):
+    for d in corpus.dictations:
+        if d.finish or not d.events:
+            continue
+        resp = d.stage("whisper.response")
+        chars = resp.get("chars") if resp else None
+        if not isinstance(chars, (int, float)) or chars <= 0:
+            continue
+        last = _ordered(d)[-1]
+        launch = None
+        for e in corpus.events[last.index + 1:]:
+            if e.stage == "app.launched":
+                launch = e
+                break
+        if launch is None:
+            continue  # still running, or the corpus ends: not a death
+        recovered = None
+        for e in corpus.events[launch.index + 1:]:
+            if e.stage == "dictation.start":
+                break
+            if e.stage == "dictation.recovered" and e.get("trace_id") == d.tid:
+                recovered = e
+                break
+        if recovered is not None:
+            continue
+        yield Finding(
+            "transcript-lost-on-death", ERROR,
+            f"{d.key}: {int(chars)} characters transcribed, no "
+            f"dictation.finish, and the process was relaunched "
+            f"{(launch.ts - last.ts).total_seconds():.0f}s after the last "
+            f"line ({last.stage}) with no dictation.recovered for it",
+            ts=str(resp.ts), dictation=d.key, index=resp.index,
+            detail={"chars": chars, "last_stage": last.stage,
+                    "relaunched_at": str(launch.ts),
+                    "gap_secs": round((launch.ts - last.ts).total_seconds(), 1)},
+        )
+
+
+@invariant(
+    "paste-repair-skipped-on-prefix", WARN,
+    "A skipped paste repair is not left on a fragment",
+    "paste.repair with an outcome starting skipped_ while landed_chars < "
+    "expected_chars: the repair gave up and what the user got is a prefix "
+    "of the dictation. When the expected text is in the record the prefix "
+    "is tested directly; it never is today (dictated text is redacted at "
+    "parse time and `landed` is only the first 32 characters), so the "
+    "grade is landed_chars < expected_chars and the finding says the "
+    "prefix test was not possible.",
+)
+def check_paste_repair_skipped(corpus: Corpus):
+    for e in corpus.events:
+        if e.stage != "paste.repair":
+            continue
+        outcome = e.get("outcome")
+        if not isinstance(outcome, str) or not outcome.startswith("skipped_"):
+            continue
+        landed, landed_n = e.get("landed"), e.get("landed_chars")
+        exp_n = e.get("expected_chars")
+        expected = e.get("expected")
+        if isinstance(expected, str) and isinstance(landed, str):
+            if not (expected.startswith(landed) and len(landed) < len(expected)):
+                continue
+            how = "landed text is a prefix of the expected text"
+            tested = True
+        elif (isinstance(landed_n, (int, float))
+              and isinstance(exp_n, (int, float)) and landed_n < exp_n):
+            how = ("landed_chars < expected_chars; prefix test not possible, "
+                   "the expected text is not in the trace")
+            tested = False
+        else:
+            continue
+        yield Finding(
+            "paste-repair-skipped-on-prefix", WARN,
+            f"{e.tid or '(no id)'}: repair {outcome}, {landed_n} of "
+            f"{exp_n} characters landed ({how})",
+            ts=str(e.ts), dictation=None, index=e.index,
+            detail={"outcome": outcome, "landed_chars": landed_n,
+                    "expected_chars": exp_n, "prefix_tested": tested},
+        )
 
 
 @invariant(

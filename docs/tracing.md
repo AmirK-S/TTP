@@ -147,6 +147,7 @@ anything from a missing launch line.
 |---|---|
 | `app.launched` | Session boundary, with version and platform. Everything below it belongs to one run of the app. Also carries `build` — version plus the 7-character commit — and it is **the only stage that does**, because it is the only one whose answer is fixed for the process. Its `proc` is therefore the id of a process that really is the app; see "Who wrote this line". |
 | `app.panic` | **The process died of a panic**, and this is the last thing it managed to say. `msg` (capped at 300 characters, with the truncation announced), `location`, and the `thread` that died — the paste injection runs on a `spawn_blocking` worker, the Fn timer on the macOS main thread, and which one it was is half the diagnosis. Written straight to the file by the panic hook rather than through the writer thread, because a queued line does not survive `panic = "abort"`. |
+| `app.exit` | **The process is ending cleanly.** Written once, from `RunEvent::Exit`, and flushed to disk before the process goes. `reason`: `tray_quit`, `update_relaunch`, `uninstall`, `restart` (a restart asked by the frontend, Tauri's restart code) or `exit` (anything else that ends the event loop). `code` is the exit code Tauri was given, `null` when the exit did not come through `AppHandle::exit`. **A process that wrote `app.launched` and no `app.exit` did not end cleanly**: with an `app.panic` it panicked, without one it was killed (SIGKILL, a crash that ran no panic hook, the OS taking it down). Match the two by `proc`, not by order: on an update relaunch the new process's `app.launched` can land before the old one's `app.exit`. Builds before 2026-12-19 never write it, and on Windows a staged update hands over to the installer, which ends the process without the run events: there `update.apply` is the last line. |
 | `hotkey.press` / `hotkey.release` | The Fn/Globe key was seen. **No line here means the input layer never fired** — the recording never started. |
 | `hotkey.trigger_set` | A trigger the tap now listens for: `slot` is `main` or `second` (the optional second trigger, for an external keyboard whose Fn never reaches the Mac), `trigger` a slug — `fn`, `modifier:54`, `key:49+0x80000`, `mouse:3` — or `null` when the second one is removed. Written at launch and on every change. `hotkey.press` carries the same slug. |
 | `hotkey.capture_started` / `hotkey.capture` | Settings asked for a new trigger, and what came of it: `captured` (with the trigger), `rejected` (a bare letter, Caps Lock), `cancelled` (Esc), `timed_out` (15 s — a capture swallows every key, so it cannot be left running), `abandoned` (Settings cancelled). |
@@ -154,7 +155,7 @@ anything from a missing launch line.
 | `hotkey.swallow_tap_armed` / `hotkey.swallow_tap_unavailable` / `hotkey.swallow_tap_rearmed` | The second, active tap that keeps a key or mouse-button trigger from also reaching the focused app. `unavailable` carries `accessibility`: without it the trigger still works but is not swallowed. |
 | `paste.deferred` | **This dictation's text waited for the next one's key to come up.** The user started a new dictation while this one was still on its way and was holding a modifier (Fn, ⌘, ⌥) to talk; typing then would have put the text in with that key physically down. `waited_ms` is how long it held back. A `paste.modifiers` line after it means the key was still down when the wait ended. |
 | `hotkey.ignored` | A press that did nothing, with the `state` it arrived in — normally `Processing`, the ~0.4 s between release and the pipeline taking the audio. |
-| `state.idle_skipped` | **A finishing dictation declined to end a newer recording.** The pipeline hands the hotkey back as soon as it has the audio; its closing `Idle` used to turn the next dictation's `Recording` into `Idle`, reclaiming that capture (`capture.orphan_reclaimed`) while the key was held, and the press after that beeped and recorded nothing (`capture.stop_failed`). |
+| `state.idle_skipped` | **A finishing dictation declined to end a newer recording.** The pipeline hands the hotkey back as soon as it has the audio; its closing `Idle` used to turn the next dictation's `Recording` into `Idle`, reclaiming that capture (`capture.orphan_reclaimed`) while the key was held, and the press after that beeped and recorded nothing (`capture.stop_failed`). `reason`: `newer_recording_in_progress`, or since 2026-12 `newer_press_processing` (the next press was already released and is being stopped; the dictation knows its press from `capture_driver`). |
 | `state.transition_dropped` | A pipeline state change lost to a contended lock. A dropped `Idle` parks the app in `Processing`, so this line is the explanation for presses that stop working. |
 | `hotkey.double_tap` / `hotkey.hands_free_stop` | The two hands-free edges: the double tap that latched recording on, and the press that ended it. |
 | `hotkey.tap_armed` / `hotkey.tap_create_failed` / `hotkey.tap_abandoned` | The tap's lifecycle at its ends. `tap_abandoned` is terminal: after three rebuilds the Fn key does nothing until relaunch. |
@@ -167,6 +168,13 @@ anything from a missing launch line.
 | `hotkey.stale_fn_cleared` | The Globe key was latched "held" and we forced it down. Keystrokes injected before this were being routed to the Globe shortcut layer. |
 | `hotkey.timer_stall` | The 20 ms poll timer skipped `gap_ms`. The process was descheduled — nothing advanced during that window: no hotkey, no state machine, no in-flight dictation. TTP now holds an activity assertion for the whole Recording → Idle window (see `crate::activity`), so a stall spanning a dictation should no longer be possible; one that still appears is worth investigating. |
 | `capture.start` | Which microphone actually served the recording, its rate/channels/format, whether it is the OS default, and what the user had asked for. `route` says why that device: `pinned` (picked in Settings), `pinned_missing` (the pick is not connected, the default stood in), `system_default`, `builtin_over_bluetooth` (the default is a Bluetooth headset, so the Mac's own microphone recorded and the headset stayed out of its call profile), `bluetooth_lid_closed` / `bluetooth_no_builtin` (the headset stayed because the built-in microphone is disconnected or absent). `sample_limit` is the callback's backstop for this capture: past that many samples it stops writing, whoever does or does not own the stream. |
+| `capture.start_slow` | **The microphone took a second or more to open** (`total_ms`, `device`). Words spoken before it opened are not in the recording. `capture.start.resolve_ms` says how much of that was the permission check, device lookup and default config; the rest is building and starting the stream. Added after the 12 s start of 2026-11-22 and the 5 s one of 2026-12-02 went unexplained. |
+| `capture.config_refused` | **The device refused the configuration it reported as its default** (`error`, `tried` as rate/channels/format, `supported`: every range the device lists, `candidates`: up to two it will try next). The dead-input watch is disarmed at this point, so the next press is not timed from a stream that never ran. Added after 2026-12-05, when the Mac's own microphone refused `f32` four times in two hours. |
+| `capture.config_fallback` | One of the candidates worked (`using`). The recording carries that configuration. No `capture.config_fallback` after a `capture.config_refused` means every candidate failed too, the empty WAV was removed and the start failed with the first error. |
+| `recording.too_short` | The key was held under 300 ms (`ms`): taken as an accidental tap, the microphone is closed, its WAV deleted and nothing is transcribed. Written by `capture_driver` since 2026-12; before that the webview wrote it as `ui.recording.too_short`. |
+| `recording.process_failed` | The pipeline returned an error for a stopped capture (`error`). The pipeline's own stages say where; this line says the driver saw it. Written by `capture_driver` since 2026-12; before that the webview wrote it as `ui.recording.process_failed`. |
+| `capture.aborted` | **The capture stream died under the user** (`reason`, cpal's message: another app took the device exclusively, the device vanished; `press`). The recording is closed, its WAV deleted, and the pill says another app took the microphone. Only the live capture of the same press is closed: an error from an older stream that arrives late does nothing and writes nothing. Before 2026-12 the webview handled this and wrote nothing. |
+| `capture.driver_lost` | A start or stop could not be handed to `capture_driver`'s worker because it is gone. Should never appear; if it does, nothing opens or closes the microphone until relaunch. |
 | `capture.stop` | Samples the callback delivered, and whether the OS default input changed while the user was talking (`default_at_start` vs `default_now`; before 2026-09-27 it compared the device opened with the default, so every pinned dictation read `device_changed:true`). `sample_cap_hit:true` means the callback hit `sample_limit` and threw away everything after it. |
 | `capture.duration_cap` | **The recording reached `limit_secs` (five minutes) and was stopped.** `stopped:false` means there was no recording left to stop; `hands_free` says which mode it was in, `null` when nothing was stopped. Before this line existed the cap sent a fake key release, which hands-free mode ignores, so an unattended hands-free session had no ceiling at all. What was captured is still transcribed. |
 | `capture.stop_waited_for_start` | The stop path found a start still in flight and waited for it, so the recording is collected rather than orphaned. `ms` is how long it waited; **`timed_out:true` is the interesting one** — it means the 3-second settle window elapsed with the start still unfinished, which the constant's own comment says cannot happen. When it does, `capture_arbiter` is the only thing between the user and a live microphone. |
@@ -185,7 +193,7 @@ anything from a missing launch line.
 | `screen_context.relevance` | What of the capture was worth sending: `dictionary_terms` (spellings from the user dictionary, placed first), `screen_captured`, `terms_available`, `terms_sent` (only terms that sound like a dictated word), `continues_sentence` (the text before the cursor ends mid-sentence), `sent`. `sent:false` is the normal case and costs polish nothing. |
 | `screen_context.join` | A space was put in front of the pasted text because the cursor sat right after a word. History keeps the text without it. |
 | `polish.decision` | Whether polish was going to be attempted at all, and why: `setting_enabled`, `quota_ok`. Emitted before the attempt, so a dictation with no `polish.attempt` says here whether it was skipped or never eligible. |
-| `polish.attempt` | One call to the polish model, with its `model`, `status` and `ms`. A non-200 here is the shape `polish-call-failed` keys off — 403, 429 and 404 look identical to the user and are three different bugs. |
+| `polish.attempt` | One call to the polish model, with its `model`, `status` and `ms`. A non-200 here is the shape `polish-call-failed` keys off — 403, 429 and 404 look identical to the user and are three different bugs. `reason:"budget_exhausted"` with `decision:"retry"` is a 400 `json_validate_failed` where the model spent its completion budget reasoning before writing the JSON; the next attempt goes out at once with twice the budget (`max_completion_tokens`). |
 | `polish` | Now also carries `ms`, and the *reason*: `guard_reason` when the guard rejected the model's answer, `error_category` (`rate_limited` / `invalid_api_key` / `polish_failed`) when the call failed. Both used to exist only as a Sentry breadcrumb, which is off by default and is not in the file a user attaches to a bug report. |
 | `cleanup`, `polish`, `dictionary` | Each text transformation, with `changed` and before/after character counts. A `to.chars` of 0 names the stage that emptied the transcription. `polish.outcome` is `applied` / `failed` / `guard_rejected` / `skipped` — what actually happened, not whether it was allowed to try. |
 | `polish.outage` | Polish has failed `consecutive_failures` times in a row against `model`. Emitted on every failure; the user is notified once per session at three. |
@@ -193,13 +201,15 @@ anything from a missing launch line.
 | `paste.decision` | `type` (direct keystrokes) or `clipboard` (Cmd+V), how many characters, and `app` — the bundle id of the frontmost application, i.e. where the text was aimed. Bundle id only; a window title is user content. Without it, a blind `paste.verify` names no suspect. |
 | `paste.skipped` | Injection was not attempted at all. `reason:"no_accessibility"` — the text went to the clipboard and System Settings was opened for the user. Distinct from `paste.result {"ok":false}`, which means we tried and failed. |
 | `paste.modifiers` | A modifier key was still held at injection time. Only emitted when one was. |
-| `paste.result` | Whether the events were posted. |
+| `paste.result` | Whether the events were posted. On the typing path (macOS) also: `chunks`, the events posted (16 UTF-16 units each at most); `inject_ms`, from the first event to the last, pauses included (`ms` also counts the 25 ms focus settle and any `paste.deferred` wait); `pauses` and `pause_ms`, the drain pauses taken, one after every 16 chunks. A text of 256 units or less goes out in one burst with `pauses:0`; a longer one waits `pause_ms` between batches so the target can take each in (the Claude composer lost the end of 9 of 75 long unpaced bursts, Oct–Dec 2026). |
 | `paste.verify` | Whether they **landed**. See below. |
 | `clipboard.restore` | The user's pre-record clipboard was put back. |
 | `correction_window.started` | The dictionary correction watcher was armed. |
 | `history.saved`, `usage.recorded`, `files.cleaned` | Post-paste bookkeeping. All trivial and synchronous — a large jump between any two of these means the process stalled, not that the step is slow. |
 | `usage.polish_recorded` | The polish usage record was written, **and it was written off the critical path**. That is what the line is for: it is emitted from a `spawn_blocking`, so its timestamp lands *after* `paste.result` on the same dictation. A timestamp that lands before it means the move back onto the path has been undone. `ms` is what the write cost, keychain included. |
 | `files.swept` | **Stale audio was deleted from disk.** One line per directory (`dir`: `audio_backups` or `recordings`), removing every `.wav` last modified more than 24 hours ago: `count`, `bytes`, and `oldest_age_h`. `trigger:"launch"` always writes both lines, `count:0` included, so a session shows that the sweep ran. `trigger:"hourly"` writes only when something was removed. Before this, the only sweep ran at launch and never looked in `recordings/`, where every exit before `files.cleaned` leaves its working WAV. |
+| `dictation.recovered` | **A dictation the previous process never finished was handed back at launch.** Its text had been on disk since Whisper answered; see "When the process dies mid-dictation". `trace_id` is the dead dictation's id, so `grep <id>` joins its own lines and this one. `chars` is the length of what was handed back (the text about to be pasted when the dictation got that far, Whisper's otherwise), `age_s` the seconds since Whisper answered, `to` is `history`, or `clipboard` when history is off or refused the entry. Never the text. A WARN in `ttp.log` says the same. |
+| `pending.expired` | A pending file older than seven days was deleted unread at launch: `trace_id`, `age_s`. Recovery runs at every launch, so a file this old could not be delivered launch after launch, or the clock jumped. |
 | `cosmetics.state` | **Once per launch: is the Companion (sound packs, the pill's face) unlocked here, and why.** `unlocked`, and `via`: `licence`, `env` (the `TTP_COSMETICS` override maintainer builds carry) or `none`. `licence_status` is the cached licence's raw status (`active`, `expired`, …) or `null` when none was ever activated, so a lapsed licence and "never bought one" do not look alike. `legacy_trial:true` means this install once started the 4-day trial that was removed on 2026-09-11; with `unlocked:false` it explains a supporter-less user whose sounds and face went away. Written off the main thread, because both files it reads are signed and verifying them reads the keychain. |
 | `tray.copy_last` | The user picked **Copy last transcription** from the menu-bar icon. `ok:true` carries `chars` and `age_s`, the age of the copied entry in seconds; never the text. `ok:false` carries `reason`: `history_empty` (nothing to copy, which includes history being turned off) or `clipboard_write_failed` with `error`. The entry is the newest one in history, so a dictation that was dropped before `history.saved` cannot be what gets copied. |
 | `settings.snapshot` | The configuration this dictation ran under: polish, transcription language, VAD, hands-free, history, diagnostics, companion face. A dictation is a function of its settings and now says which ones. |
@@ -228,12 +238,21 @@ anything from a missing launch line.
 Where the field reads back as text, the verifier also compares *what* arrived
 with what was typed (`paste/landing.rs`). `text_complete` says whether any read
 held the whole text. When scraps sit unchanged for 80 ms, a `paste.repair` line
-follows: the verifier selected the scraps (AX range, read back to confirm) and
-retyped the text over them. Its `outcome` is `repaired`, `late_complete` (a slow field finished on its own), `repair_failed` or
+follows. When the scraps are the *start* of the text and the caret reads back
+right after them, only the missing end is typed there (`repaired_suffix`,
+`suffix_chars` = how many characters that was): the shape of the long
+dictations into the Claude composer in Oct–Dec 2026, where whole 16-character
+chunks arrived and the rest did not. Otherwise the verifier selects the scraps
+(AX range, read back to confirm) and retypes the text over them; when the
+scraps were a start and this fallback was used, `suffix_skipped` says why
+(`caret_elsewhere`, with the `caret` read as `[start, length]`, or
+`caret_unreadable`). Its `outcome` is `repaired`, `repaired_suffix`,
+`late_complete` (a slow field finished on its own), `repair_failed` or
 `skipped_<why>` (`recording`, `app_changed`, `field_changed`: the user edited
-or sent it, `selection_no_focus` / `selection_refused` / `selection_unconfirmed`:
+or sent it, `user_return`: the user pressed Return since the injection began
+and a busy app may still send on it, `selection_no_focus` / `selection_refused` / `selection_unconfirmed`:
 the AX selection could not be placed or confirmed); `landed` carries the scraps when diagnostics are
-on. `repaired` and `late_complete` give `observed` with that `reason`; any
+on. `repaired`, `repaired_suffix` and `late_complete` give `observed` with that `reason`; any
 other outcome gives `verdict:"partial"`, puts the full text on the clipboard
 (`clipboard.recovery`) and the pill says ⌘V. Seen 2026-09-26 (`0024-8368`): 156
 characters typed into the Claude composer, 21 arrived, the last character of
@@ -373,6 +392,51 @@ Each of these also writes one WARN line to `ttp.log` naming the trace id, so a
 user who only attaches `ttp.log` to a bug report still shows that a dictation
 was dropped and why.
 
+## When the process dies mid-dictation
+
+On 2026-12-07 a 287-second dictation (`0009-9b68`) came back from Whisper as
+3,148 characters, and the process died about six seconds later, during the
+polish call: no `app.panic`, no crash report, relaunched six seconds after.
+The text existed nowhere but the trace, and only because diagnostics was on.
+
+Since then, as soon as Whisper has answered with text, the pipeline writes
+`pending/<trace-id>.json` in the app data directory: Whisper's text, the trace
+id, the time, and the bundle id of the frontmost app. Once polish and the
+dictionary have run, the file is rewritten with the text about to be pasted.
+Each write goes through a temp file, an fsync and a rename, on the blocking
+pool, so the fsync never sits between Whisper and the paste. A write that
+fails says so on `degraded {"site":"pending.write"}`; nothing is traced when
+it works.
+
+The file is deleted when the dictation reaches `files.cleaned` (the text is in
+the app or on the clipboard, and in history when that is on), and on the three
+drops after Whisper: `glossary_ghost`, `prompt_introducer_leak` and
+`hallucination`. It is **kept on purpose** in one exit only,
+`clipboard_write_failed`, where the text reached neither the app, the
+clipboard nor history: the file is then its only copy. A dictation that ends
+in `no_speech` or earlier never had text, so never had a file.
+
+At launch, before the hotkey is armed, every file left in `pending/` belongs
+to a process that is gone. With history on, each text becomes a history entry,
+oldest first. With history off, or for a text history refused, the texts go to
+the clipboard together, oldest first, separated by a blank line. Either way a
+notification says where the words went, the file is deleted once they got
+there, and `dictation.recovered` is written. A file that cannot be read is
+reported (`degraded {"site":"pending.corrupt"}`) and kept; a file older than
+seven days is deleted unread (`pending.expired`). Leftover `.tmp` files, from
+a write the process died in, are removed. The entry's history timestamp is the
+time of recovery, so it sits at the top of History and is what the menu bar's
+**Copy last transcription** copies.
+
+So a dictation with a `whisper.response` and no `dictation.finish`, in a
+process that died, should be followed, after the next `app.launched`, by a
+`dictation.recovered` carrying its id. If not, look for `pending.write`.
+
+**Privacy.** The pending file holds the dictated text in clear, the same
+exposure as `history.json`, and on macOS it is readable by its owner only. It
+respects the history setting by living only until the dictation finishes:
+with history off, nothing stays on disk after a dictation that ended normally.
+
 ## `degraded` — the failures that were swallowed
 
 Seven defects in this app stayed invisible for weeks because every layer
@@ -401,6 +465,10 @@ grep ' degraded ' ttp-trace.log
 | `keychain.csprng` | The OS CSPRNG failed. Exotic, and worth knowing about. |
 | `settings.fsync` | `sync_all` on the temp settings file failed, so the atomic-rename write installed a file whose bytes are not on disk. `architecture.md` advertises "a crash mid-write can never corrupt the live settings file"; this line is that guarantee reporting its own absence. `installed:false` — the temp file was removed and the error was returned as well as recorded. |
 | `capture.reclaim` | The Idle backstop could not close an orphaned capture: either `STATE`'s lock was poisoned, or the arbiter and `STATE` disagreed about whether a capture was live. **This one is not benign.** The whole 11-hour-microphone guarantee rests on those two agreeing, so a line here means the guarantee is unverified for that cycle. `check_trace.py` reports it as `capture-arbiter-left-live`. |
+| `pending.write` | The safety copy of a dictation's text could not be written; `step` is `dir`, `create`, `write`, `fsync`, `rename` or `serialize`. The dictation carries on. If the process then dies before it finishes, its words are lost, as every dictation's were before 2026-12. |
+| `pending.delete` | The safety copy of a finished or dropped dictation could not be deleted. The next launch will hand that text back although the dictation did finish. |
+| `pending.corrupt` | At launch, a pending file could not be read or parsed (`file`, `error`). **It is kept** (`kept:true`) so a person can open it, and reported again at every launch until someone does. |
+| `pending.recover` | At launch, a recovered text did not reach its destination: `trace_id`, `step`, `error`. `step:"history"` falls back to the clipboard, `step:"clipboard"` keeps the file for the next launch, `step:"delete"` means the text was delivered and will be delivered again, `step:"dir"` means the app data directory was unavailable and nothing was scanned. |
 
 A `degraded` line is not an error. It is the sentence "we carried on without
 this", written down.
@@ -457,6 +525,12 @@ grep app.launched ttp-trace.log
 
 # The app dying of a panic, with the thread that took it down
 grep app.panic ttp-trace.log
+
+# Sessions and how they ended: a proc with app.launched and no app.exit died
+grep -E 'app\.(launched|exit)' ttp-trace.log
+
+# Dictations handed back at launch after the app died mid-dictation
+grep dictation.recovered ttp-trace.log
 ```
 
 ## When a dictation takes minutes
@@ -727,7 +801,9 @@ used to be on this list have moved off it — `vad.*`, `settings.snapshot`,
   installed before `tauri::Builder`, so it covers a panic during Tauri
   `setup()` too. What is still unreported is a death that runs no Rust code
   on the way out: SIGKILL, a segfault, an OOM kill, the window server tearing
-  the process down.
+  the process down. Since 2026-12-19 such a death is at least visible by
+  absence: every clean exit writes `app.exit`, so a process with an
+  `app.launched` and no `app.exit` died. Why it died is still not recorded.
 
 What remains:
 
@@ -735,7 +811,9 @@ What remains:
   records through `trace_api::trace_ui`: `ui.error` and
   `ui.unhandled_rejection` for anything uncaught in any window, and
   `ui.recording.start_failed` / `stop_failed` / `process_failed` /
-  `too_short` around the handoff to Rust. What is still dark is a frontend
+  `too_short` around the handoff to Rust. Since 2026-12 that handoff is
+  gone: `capture_driver` opens, stops and transcribes from Rust, so those
+  four `ui.recording.*` lines only appear in older traces. What is still dark is a frontend
   that fails silently — a handler that never runs, rather than one that
   throws.
 - **Setting changes are now covered.** `settings.changed` lists the keys each

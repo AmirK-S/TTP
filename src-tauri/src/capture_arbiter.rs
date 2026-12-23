@@ -121,10 +121,11 @@ struct Inner {
     /// NOT clear it: the stop's 400 ms driver drain runs in Processing and the
     /// stream must stay live for all of it.
     wanted: bool,
-    /// Incremented on every `state → Recording`.
+    /// Incremented on every `state → Recording`. Equal to `AppState::press`.
     want_gen: u64,
-    /// Starts that have begun and not yet returned.
-    starts_in_flight: u32,
+    /// The generation of every start that has begun and not yet reached its
+    /// publish decision or returned. One entry per start: a press has one.
+    starts_in_flight: Vec<u64>,
     /// Stops that have begun and not yet returned. A stop in flight will
     /// collect whatever is live, so the Idle backstop must not race it.
     stops_in_flight: u32,
@@ -144,7 +145,7 @@ impl Arbiter {
             inner: Mutex::new(Inner {
                 wanted: false,
                 want_gen: 0,
-                starts_in_flight: 0,
+                starts_in_flight: Vec::new(),
                 stops_in_flight: 0,
                 live: false,
             }),
@@ -159,11 +160,13 @@ impl Arbiter {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `state → Recording`. The user is asking for the microphone.
-    pub fn user_wants_capture(&self) {
+    /// `state → Recording`. The user is asking for the microphone. Returns
+    /// the press's generation.
+    pub fn user_wants_capture(&self) -> u64 {
         let mut inner = self.lock();
         inner.wanted = true;
         inner.want_gen = inner.want_gen.wrapping_add(1);
+        inner.want_gen
     }
 
     /// `state → Idle`. The user is not asking for the microphone any more,
@@ -172,18 +175,32 @@ impl Arbiter {
         self.lock().wanted = false;
     }
 
-    /// Begin a start. The returned ticket must be presented to
-    /// [`try_publish`] and released with [`end_start`].
+    /// Begin a start for the current press.
+    #[cfg(test)]
     pub fn begin_start(&self) -> StartTicket {
-        let mut inner = self.lock();
-        inner.starts_in_flight = inner.starts_in_flight.saturating_add(1);
-        StartTicket { gen: inner.want_gen }
+        let gen = self.lock().want_gen;
+        self.begin_start_for(gen)
     }
 
-    /// A start has returned, however it returned.
-    pub fn end_start(&self) {
+    /// Begin a start for press `gen`. The ticket is presented to
+    /// [`publish_and_end`], and released with [`end_start_of`] by a start
+    /// that returns before it gets there.
+    pub fn begin_start_for(&self, gen: u64) -> StartTicket {
+        self.lock().starts_in_flight.push(gen);
+        StartTicket { gen }
+    }
+
+    /// A start has returned before its publish decision, however it returned.
+    pub fn end_start_of(&self, ticket: StartTicket) {
         let mut inner = self.lock();
-        inner.starts_in_flight = inner.starts_in_flight.saturating_sub(1);
+        if let Some(i) = inner.starts_in_flight.iter().position(|g| *g == ticket.gen) {
+            inner.starts_in_flight.swap_remove(i);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn end_start(&self) {
+        self.lock().starts_in_flight.pop();
     }
 
     /// May this start go live?
@@ -191,8 +208,27 @@ impl Arbiter {
     /// Called under `audio_capture::STATE`'s lock, in the same critical
     /// section as the publish, so it cannot be overtaken by the `take()` in
     /// `stop_recording_inner`.
+    #[cfg(test)]
     pub fn try_publish(&self, ticket: StartTicket) -> Publish {
+        Self::decide(&mut self.lock(), ticket)
+    }
+
+    /// May this start go live? And the start is over, in the same critical
+    /// section.
+    ///
+    /// One section, not two: between a publish and a separate end, the Idle
+    /// backstop could see a live capture with a start still in flight, skip
+    /// it, and leave it live with nobody coming for it (review of 2026-12-19).
+    /// The caller must not release the ticket again.
+    pub fn publish_and_end(&self, ticket: StartTicket) -> Publish {
         let mut inner = self.lock();
+        if let Some(i) = inner.starts_in_flight.iter().position(|g| *g == ticket.gen) {
+            inner.starts_in_flight.swap_remove(i);
+        }
+        Self::decide(&mut inner, ticket)
+    }
+
+    fn decide(inner: &mut Inner, ticket: StartTicket) -> Publish {
         if !inner.wanted {
             return Publish::Refuse(Refusal::UserIdle);
         }
@@ -219,22 +255,34 @@ impl Arbiter {
         }
     }
 
-    /// Whether a start is in flight. `stop_recording_inner` waits on this
-    /// before concluding it has nothing to stop.
+    /// Whether any start is in flight.
+    #[cfg(test)]
     pub fn start_in_flight(&self) -> bool {
-        self.lock().starts_in_flight > 0
+        !self.lock().starts_in_flight.is_empty()
+    }
+
+    /// Whether the start of press `gen` is in flight. `stop_recording_inner`
+    /// waits on this before concluding it has nothing to stop: on its own
+    /// press's start, never on an older one that hung.
+    pub fn start_in_flight_for(&self, gen: u64) -> bool {
+        self.lock().starts_in_flight.contains(&gen)
     }
 
     /// Is there a live capture that nobody is coming for?
     ///
     /// Asked on the `Idle` transition. `true` only when the user is done, a
-    /// capture is published, and no start or stop is running that would
-    /// otherwise handle it — so in the healthy case, where the stop has just
-    /// taken the capture and returned, this is `false` and the backstop costs
-    /// one uncontended mutex.
+    /// capture is published, and no stop is running that would otherwise
+    /// handle it — so in the healthy case, where the stop has just taken the
+    /// capture and returned, this is `false` and the backstop costs one
+    /// uncontended mutex.
+    ///
+    /// Starts in flight do not count. A start publishes and ends in one
+    /// critical section, and with the user done it can only be refused, so
+    /// none of them is coming for this capture. Counting them let a start that
+    /// never returned (a hung device) switch the backstop off until relaunch.
     pub fn should_reclaim(&self) -> bool {
         let inner = self.lock();
-        !inner.wanted && inner.live && inner.starts_in_flight == 0 && inner.stops_in_flight == 0
+        !inner.wanted && inner.live && inner.stops_in_flight == 0
     }
 
     /// The reclaim happened; nothing is live any more.
@@ -454,6 +502,38 @@ mod tests {
         let fresh = a.begin_start();
         assert_eq!(a.try_publish(fresh), Publish::Go);
         a.end_start();
+    }
+
+    /// Review of 2026-12-19: publish and end are one step, so the backstop
+    /// never sees a live capture whose start is still counted in flight.
+    #[test]
+    fn a_publish_ends_its_start_in_the_same_step() {
+        let a = Arbiter::new();
+        let press = a.user_wants_capture();
+        let ticket = a.begin_start_for(press);
+        assert!(a.start_in_flight_for(press));
+        assert_eq!(a.publish_and_end(ticket), Publish::Go);
+        assert!(!a.start_in_flight_for(press));
+        a.user_done_with_capture();
+        assert!(a.should_reclaim(), "nobody else is coming for it");
+    }
+
+    /// A start that never returns must not hold up later presses' stops, nor
+    /// switch the backstop off.
+    #[test]
+    fn a_hung_start_only_concerns_its_own_press() {
+        let a = Arbiter::new();
+        let hung = a.user_wants_capture();
+        let _never_returns = a.begin_start_for(hung);
+        a.user_done_with_capture();
+
+        let next = a.user_wants_capture();
+        let ticket = a.begin_start_for(next);
+        assert_eq!(a.publish_and_end(ticket), Publish::Go);
+        assert!(a.start_in_flight_for(hung));
+        assert!(!a.start_in_flight_for(next), "the next stop does not wait on the hung start");
+        a.user_done_with_capture();
+        assert!(a.should_reclaim(), "the backstop still works");
     }
 
     #[test]

@@ -35,7 +35,6 @@
     "clipboard_write_failed": "Échec de l'écriture dans le presse-papiers",
     "enable_accessibility": "Active l'Accessibilité pour le collage automatique",
     "paste_failed": "Collage impossible. Le texte est dans ton presse-papiers — Cmd+V.",
-    "rate_limit_exceeded": "Doucement. Attends quelques secondes et réessaie.",
     "api_timeout": "Groq n'a pas répondu à temps. Wi-Fi capricieux ?",
     "api_network": "Erreur réseau : {{error}}",
     "api_invalid_key": "Clé API invalide",
@@ -46,6 +45,7 @@
     "recording_already_in_progress": "Enregistrement déjà en cours. Arrête-le d'abord.",
     "microphone_generic": "Erreur micro : {{error}}",
     "audio_stream_interrupted": "Une autre app a pris le micro. Réessaie.",
+    "microphone_slow": "Le micro a mis trop de temps à s'ouvrir. Réessaie.",
     "input_monitoring_required": "TTP a besoin de la Surveillance des entrées pour entendre ton raccourci. Ouvre Réglages Système → Confidentialité et sécurité → Surveillance des entrées, active TTP, puis redémarre l'app.",
     "license_key_empty": "La clé de licence ne peut pas être vide",
     "license_none_to_deactivate": "Aucune licence à désactiver",
@@ -93,7 +93,9 @@
     "addToAccessibility": "Ajoute TTP dans Accessibilité, puis colle avec Cmd+V",
     "textCopied": "Texte copié. Colle avec Cmd+V.",
     "accessibilityRegrantTitle": "TTP · Réautoriser l'Accessibilité",
-    "accessibilityRegrantBody": "Après mise à jour : ouvre Réglages Système → Accessibilité, retire TTP (−), puis rajoute-le (+) et sélectionne TTP."
+    "accessibilityRegrantBody": "Après mise à jour : ouvre Réglages Système → Accessibilité, retire TTP (−), puis rajoute-le (+) et sélectionne TTP.",
+    "dictationRecoveredHistory": "TTP s'est fermé avant la fin d'une dictée. Ton texte est dans l'historique.",
+    "dictationRecoveredClipboard": "TTP s'est fermé avant la fin d'une dictée. Ton texte est dans le presse-papiers, prêt à être collé."
   },
   "dialog": {
     "clearDictionary": {
@@ -421,6 +423,7 @@
     "subtitle": "TTP a été mis à jour.",
     "dismiss": "Compris",
     "notes": {
+      "3-2-7": "Moins de dictées perdues.\n• Les dictées ne sont plus refusées après une mise en veille de l'ordinateur.\n• Le micro s'ouvre plus vite, et ne reste plus allumé après une dictée.\n• Si un micro refuse ses réglages habituels, TTP en essaie d'autres au lieu d'abandonner.\n• Si TTP se ferme pendant qu'il met ton texte au propre, tu retrouves le texte au lancement suivant.\n• Les longs textes sont tapés en plus petits morceaux, et TTP ajoute la fin si elle manque.",
       "3-2-6": "TTP peut se taire.\n• Nouveau réglage « Silencieux » : aucun son au début ni à la fin d'une dictée, pour dicter en réunion ou en entretien sans te faire entendre. Un clic dans le menu de la barre des menus, ou Réglages → Dictée → « Silencieux ».",
       "3-2-5": "TTP prend soin de lui-même : micro, raccourci et mises à jour.\n• Le micro se coupe vraiment après chaque dictée : le point orange ne reste plus allumé.\n• Avec des AirPods ou un autre casque Bluetooth, TTP enregistre avec le micro du Mac : ta musique garde sa qualité et l'enregistrement démarre tout de suite. Réglages → Dictée → Source audio → « Automatique ».\n• Si macOS cesse de transmettre tes touches à TTP, TTP s'en rend compte et répare son raccourci tout seul.\n• Les mises à jour arrivent toutes seules : TTP vérifie chaque heure, sans que tu l'ouvres.\n• Le dictionnaire réapprend : Groq avait retiré le modèle qu'il utilisait.",
       "3-2-4": "TTP vérifie maintenant que ton texte est arrivé en entier.\n• Si seule une partie d'une dictée arrive dans l'app, TTP s'en rend compte et retape le texte complet par-dessus, en général avant que tu aies le temps d'appuyer sur Entrée.\n• S'il ne peut pas réparer, le texte complet est dans ton presse-papiers et la pilule te le dit : ⌘V le colle en entier.",

@@ -327,10 +327,21 @@ export function Settings() {
   });
 
   useEffect(() => {
-    const unlisten = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-      if (focused) checkApiKeys();
-    });
-    return () => { unlisten.then((fn) => fn()); };
+    let mounted = true;
+    let unlisten: (() => void) | null = null;
+    getCurrentWindow()
+      .onFocusChanged(({ payload: focused }) => {
+        if (mounted && focused) checkApiKeys();
+      })
+      .then((fn) => {
+        if (mounted) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
   }, [checkApiKeys]);
 
   useTauriEvent('dictionary-changed', () => { loadDictionary(); loadUsage(); });

@@ -1,0 +1,15 @@
+[2026-09-01 10:00:00.010] [········]          app.launched {"arch":"aarch64","os":"macos","version":"3.1.6"}
+[2026-09-01 10:00:00.020] [········]          hotkey.press {"flags":"0x800000","held_ms":160}
+[2026-09-01 10:00:00.021] [········]          state.transition {"from":"Idle","to":"Recording"}
+[2026-09-01 10:00:00.061] [········]          capture.start {"channels":1,"device":"MacBook Air Microphone","format":"F32","is_os_default":true,"preferred":null,"rate":48000}
+[2026-09-01 10:00:03.761] [········]          hotkey.release {"flags":"0x0"}
+[2026-09-01 10:00:03.762] [········]          state.transition {"from":"Recording","to":"Processing"}
+[2026-09-01 10:00:04.162] [········]          capture.stop {"default_now":"MacBook Air Microphone","device":"MacBook Air Microphone","device_changed":false,"samples":179712}
+[2026-09-01 10:00:04.247] [········]          dictation.rejected {"reason":"error.rate_limit_exceeded"}
+[2026-09-01 10:00:04.251] [········]          ui.recording.process_failed {}
+[2026-09-01 10:00:04.256] [········]          state.transition {"from":"Processing","to":"Idle"}
+[2026-09-01 10:00:04.257] [········]          state.transition {"from":"Idle","to":"Idle"}
+[2026-09-01 10:00:05.257] [········]          hotkey.tap_armed {}
+[2026-09-01 10:00:06.257] [········]          hotkey.tap_armed {}
+[2026-09-01 10:00:07.257] [········]          hotkey.tap_armed {}
+[2026-09-01 10:00:08.257] [········]          hotkey.tap_armed {}

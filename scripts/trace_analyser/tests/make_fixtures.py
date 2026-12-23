@@ -796,6 +796,38 @@ def broken():
     tail(log, from_state=None)
     out["log-co-tenancy"] = log
 
+    # -- dictation-loss shapes (2026-11 / 2026-12 corpus) ------------------
+    log = new()
+    hotkey_cycle(log, samples=179712, hold_ms=3700)
+    log.free("dictation.rejected", {"reason": "error.rate_limit_exceeded"},
+             ms=85)
+    log.free("ui.recording.process_failed", {}, ms=4)
+    tail(log)
+    out["dictation-rejected-after-capture"] = log
+
+    log = new()
+    hotkey_cycle(log)
+    log.stage("0009-9b68", 0, "dictation.start",
+              {"kind": "recording", "verbose": False})
+    log.stage("0009-9b68", 900, "whisper.response",
+              {"chars": 3148, "dur_ms": 900})
+    log.stage("0009-9b68", 1000, "screen_context.block", {"chars": 12})
+    log.free("app.launched", {"arch": "aarch64", "os": "macos",
+                              "version": "3.2.6"}, ms=6000)
+    tail(log, from_state=None)
+    out["transcript-lost-on-death"] = log
+
+    log = new()
+    hotkey_cycle(log)
+    dictation(log, "0027-f6d8")
+    log.stage("0027-f6d8", 9788, "paste.repair",
+              {"dur_ms": 1, "expected_chars": 608,
+               "landed": "To be launching the dash when we",
+               "landed_chars": 32, "outcome": "skipped_selection_unconfirmed",
+               "range": [1, 32]})
+    tail(log)
+    out["paste-repair-skipped-on-prefix"] = log
+
     for name, log in out.items():
         log.write(os.path.join("broken", f"{name}.log"))
 
