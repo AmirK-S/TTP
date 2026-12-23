@@ -1525,8 +1525,15 @@ pub(crate) fn classify_transcription_error(e: &str) -> (&'static str, Option<u16
     } else if e.contains(" 401 ") || e.contains(": 401") {
         ("invalid_api_key", Some(401))
     } else if e.contains(" 403 ") || e.contains(": 403") {
-        ("invalid_api_key", Some(403))
-    } else if e.contains("413") {
+        // Not a bad key: Groq answers a bad key with 401. A 403 is a refusal
+        // of this request (a network block, a VPN, the account), and on
+        // 2026-12-22 two of them came between dictations the same key
+        // transcribed. Calling it `invalid_api_key` told the user to change a
+        // key that worked.
+        ("forbidden", Some(403))
+    } else if e.contains(" 413 ") || e.contains(": 413") {
+        // Spaced like the codes above: a bare "413" can sit inside an error
+        // page's ray id, and `too_long` is the one failure TTP does not keep.
         ("too_long", Some(413))
     } else if e.to_lowercase().contains("entity too large") || e.to_lowercase().contains("too long") {
         ("too_long", None)
@@ -1611,14 +1618,30 @@ mod pipeline_transcription_classifier_tests {
     }
 
     #[test]
-    fn invalid_api_key_401_and_403() {
+    fn invalid_api_key_is_a_401_and_a_403_is_forbidden() {
         assert_eq!(classify_transcription_error("HTTP 401 Unauthorized"), ("invalid_api_key", Some(401)));
-        assert_eq!(classify_transcription_error("HTTP 403 Forbidden"), ("invalid_api_key", Some(403)));
+        assert_eq!(classify_transcription_error("HTTP 403 Forbidden"), ("forbidden", Some(403)));
+        // The exact message of 0009-6de8, 2026-12-22.
+        assert_eq!(
+            classify_transcription_error(
+                r#"Transcription API error: 403 Forbidden - {"error":{"message":"Forbidden"}}"#
+            ),
+            ("forbidden", Some(403))
+        );
     }
 
     #[test]
     fn too_long_via_413() {
         assert_eq!(classify_transcription_error("status 413 Payload Too Large"), ("too_long", Some(413)));
+        assert_eq!(
+            classify_transcription_error("Transcription API error: 413 Payload Too Large - {}"),
+            ("too_long", Some(413))
+        );
+        // A 502 page whose ray id holds the digits is not a recording too long.
+        assert_eq!(
+            classify_transcription_error("Transcription API error: 502 Bad Gateway - ray 8f4132e"),
+            ("api_error", None)
+        );
     }
 
     #[test]
