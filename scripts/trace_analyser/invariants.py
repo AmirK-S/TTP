@@ -169,6 +169,11 @@ KNOWN_STAGES = {
     "recording.process_failed",
     # A pending transcript older than seven days, deleted unread at launch.
     "pending.expired",
+    # 2026-12: a dictation Groq refused is kept and sent again
+    # (transcription/refused.rs). `dictation.retried` carries the refused
+    # dictation's trace_id, like `dictation.recovered`.
+    "refused.kept", "refused.retry", "refused.retry_failed", "refused.dropped",
+    "refused.expired", "refused.deferred", "dictation.retried",
     # `audio.rms` below has no emitter left in the source and is kept on
     # purpose: it is the pre-`audio.signal` schema generation, 52 dictations
     # of it are in the corpus, and dropping it would list a stage the app once
@@ -1580,8 +1585,10 @@ def check_polish_outage(corpus: Corpus):
     "Transcription does not fail against the remote model",
     "A dictation aborted with reason `whisper_error`: the user pressed, "
     "spoke, and got nothing, because the transcription call failed. Reported "
-    "with the status code and error category, because 403 (bad key), 429 "
-    "(quota) and 404 (decommissioned model) are three different bugs that "
+    "with the status code and error category, because 401 (bad key), 403 "
+    "(refused: a network block, a VPN, the account; `invalid_api_key` before "
+    "2026-12-24), 429 (quota) and 404 (decommissioned model) are different "
+    "bugs that "
     "look identical to the user. ERROR, and the evidence supports it without "
     "qualification: the record is `dictation.finish`, it carries the "
     "dictation's own id, and its `outcome` is the app's own statement that "
@@ -1596,8 +1603,14 @@ def check_polish_outage(corpus: Corpus):
     "thing they had in common was the word 'remote'.",
 )
 def check_whisper_failed(corpus: Corpus):
+    # A refused dictation is kept and sent again; once `dictation.retried`
+    # names it, its words reached the user after all, and it is not a loss.
+    retried = {e.get("trace_id") for e in corpus.events
+               if e.stage == "dictation.retried"}
     for d in corpus.dictations:
         if d.reason != "whisper_error" or d.finish is None:
+            continue
+        if d.tid in retried:
             continue
         status = d.finish.get("status_code")
         category = d.finish.get("error_category")

@@ -1245,6 +1245,9 @@ pub fn run() {
             // not finish. Before the hotkey is armed below, so every file it
             // finds belongs to a process that is gone.
             transcription::pending::recover_at_launch(app.handle());
+            // Send again what Groq refused before the app closed. Delayed, so
+            // the network has a moment to come up after a login.
+            transcription::refused::retry_later(app.handle(), "launch", std::time::Duration::from_secs(30));
             {
                 let handle = app.handle().clone();
                 let spawned = std::thread::Builder::new()
@@ -1252,6 +1255,7 @@ pub fn run() {
                     .spawn(move || loop {
                         std::thread::sleep(std::time::Duration::from_secs(60 * 60));
                         transcription::backup::sweep_stale_audio(&handle, "hourly");
+                        transcription::refused::retry_later(&handle, "hourly", std::time::Duration::ZERO);
                     });
                 if let Err(e) = spawned {
                     logging::log_warn(&format!("hourly audio sweep not started: {}", e));

@@ -486,6 +486,30 @@ class TestSpecificShapes(unittest.TestCase):
             '{}\n') * 4)
         self.assertIn("transcript-lost-on-death", fired(findings))
 
+    REFUSED = (
+        '[2026-12-22 16:49:41.158] [0009-6de8] + 2714ms dictation.finish '
+        '{"error_category":"forbidden","kept":true,"ms":2714,'
+        '"outcome":"aborted","reason":"whisper_error","status_code":403,'
+        '"whisper_ms":2593}\n'
+    )
+
+    def test_a_refused_dictation_is_a_loss_until_it_is_retried(self):
+        _, findings = _analyse_text(self.REFUSED)
+        self.assertIn("whisper-call-failed", fired(findings))
+
+    def test_a_retried_dictation_is_not_a_loss(self):
+        _, findings = _analyse_text(self.REFUSED + (
+            '[2026-12-22 16:50:42.000] [········]          '
+            'dictation.retried {"trace_id":"0009-6de8","chars":312,'
+            '"age_s":61,"attempts":1,"to":"history"}\n'))
+        self.assertNotIn("whisper-call-failed", fired(findings))
+
+    def test_a_retry_of_another_dictation_does_not_count(self):
+        _, findings = _analyse_text(self.REFUSED + (
+            '[2026-12-22 16:50:42.000] [········]          '
+            'dictation.retried {"trace_id":"0001-aaaa","chars":9}\n'))
+        self.assertIn("whisper-call-failed", fired(findings))
+
     def test_paste_repair_grading(self):
         base = ('[2026-12-10 15:47:07.473] [0027-f6d8] + 9788ms paste.repair '
                 '{"dur_ms":1,"expected_chars":608,"landed":"To be launching '

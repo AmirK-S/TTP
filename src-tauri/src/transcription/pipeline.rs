@@ -1525,8 +1525,15 @@ pub(crate) fn classify_transcription_error(e: &str) -> (&'static str, Option<u16
     } else if e.contains(" 401 ") || e.contains(": 401") {
         ("invalid_api_key", Some(401))
     } else if e.contains(" 403 ") || e.contains(": 403") {
-        ("invalid_api_key", Some(403))
-    } else if e.contains("413") {
+        // Not a bad key: Groq answers a bad key with 401. A 403 is a refusal
+        // of this request (a network block, a VPN, the account), and on
+        // 2026-12-22 two of them came between dictations the same key
+        // transcribed. Calling it `invalid_api_key` told the user to change a
+        // key that worked.
+        ("forbidden", Some(403))
+    } else if e.contains(" 413 ") || e.contains(": 413") {
+        // Spaced like the codes above: a bare "413" can sit inside an error
+        // page's ray id, and `too_long` is the one failure TTP does not keep.
         ("too_long", Some(413))
     } else if e.to_lowercase().contains("entity too large") || e.to_lowercase().contains("too long") {
         ("too_long", None)
@@ -1611,14 +1618,30 @@ mod pipeline_transcription_classifier_tests {
     }
 
     #[test]
-    fn invalid_api_key_401_and_403() {
+    fn invalid_api_key_is_a_401_and_a_403_is_forbidden() {
         assert_eq!(classify_transcription_error("HTTP 401 Unauthorized"), ("invalid_api_key", Some(401)));
-        assert_eq!(classify_transcription_error("HTTP 403 Forbidden"), ("invalid_api_key", Some(403)));
+        assert_eq!(classify_transcription_error("HTTP 403 Forbidden"), ("forbidden", Some(403)));
+        // The exact message of 0009-6de8, 2026-12-22.
+        assert_eq!(
+            classify_transcription_error(
+                r#"Transcription API error: 403 Forbidden - {"error":{"message":"Forbidden"}}"#
+            ),
+            ("forbidden", Some(403))
+        );
     }
 
     #[test]
     fn too_long_via_413() {
         assert_eq!(classify_transcription_error("status 413 Payload Too Large"), ("too_long", Some(413)));
+        assert_eq!(
+            classify_transcription_error("Transcription API error: 413 Payload Too Large - {}"),
+            ("too_long", Some(413))
+        );
+        // A 502 page whose ray id holds the digits is not a recording too long.
+        assert_eq!(
+            classify_transcription_error("Transcription API error: 502 Bad Gateway - ray 8f4132e"),
+            ("api_error", None)
+        );
     }
 
     #[test]
@@ -3287,7 +3310,13 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
     let whisper_start = std::time::Instant::now();
 
     let (raw_text, detected_lang) = match transcribe_audio_detailed(&api_key, transcription_path, whisper_prompt.as_deref(), whisper_lang).await {
-        Ok(t) => (t.text, t.language),
+        Ok(t) => {
+            // Groq takes this key from this network right now: the moment to
+            // send again what it refused earlier. Delivery waits for ten
+            // seconds of quiet, so it does not land in this dictation's paste.
+            super::refused::retry_later(app, "groq_ok", Duration::ZERO);
+            (t.text, t.language)
+        }
         Err(e) => {
             // AUDI-02: Do NOT delete the original audio on API failure.
             // The backup (and original) remain on disk so the user can inspect or retry.
@@ -3301,13 +3330,26 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             // so the trace can split the catch-all "api_error" bucket by code.
             let (error_category, status_code) = classify_transcription_error(&e);
 
+            // Keep a copy of what was sent, so TTP can send it again on its
+            // own and hand the words back. Before this, the only copy was the
+            // backup, which nothing reads and the sweep deletes after a day.
+            // See `refused.rs`.
+            let kept = super::refused::retryable(error_category)
+                && super::refused::keep(app, &trace, transcription_path, whisper_lang, error_category, status_code);
+            if kept {
+                super::refused::retry_later(app, "refused", super::refused::FIRST_RETRY_DELAY);
+            }
+
             // User-facing translation key + optional interpolation params,
             // based on error category. The frontend resolves the key into
-            // localized pill text via i18next.
-            let (user_key, user_params) = match error_category {
-                "rate_limited" => ("error.transcription_rate_limited", None),
-                "invalid_api_key" => ("error.transcription_invalid_key", None),
-                "too_long" => ("error.transcription_too_long", None),
+            // localized pill text via i18next. A kept dictation says so: the
+            // user has nothing to redo, except fix the key when it is the key.
+            let (user_key, user_params) = match (error_category, kept) {
+                ("invalid_api_key", true) => ("error.transcription_invalid_key_kept", None),
+                ("invalid_api_key", false) => ("error.transcription_invalid_key", None),
+                (_, true) => ("error.transcription_kept", None),
+                ("rate_limited", false) => ("error.transcription_rate_limited", None),
+                ("too_long", false) => ("error.transcription_too_long", None),
                 _ => (
                     "error.transcription_generic",
                     Some(serde_json::json!({ "error": e.clone() })),
@@ -3315,13 +3357,19 @@ pub async fn process_recording(app: &AppHandle, audio_path: String) -> Result<St
             };
 
             emit_progress(app, "error", user_key, user_params);
-            notify(app, &crate::i18n::tr("notification.transcriptionFailed"));
+            let notification_key = if kept {
+                "notification.transcriptionKept"
+            } else {
+                "notification.transcriptionFailed"
+            };
+            notify(app, &crate::i18n::tr(notification_key));
             trace.abort(
                 "whisper_error",
                 serde_json::json!({
                     "error_category": error_category,
                     "status_code": status_code,
                     "whisper_ms": whisper_start.elapsed().as_millis() as u64,
+                    "kept": kept,
                 }),
             );
             set_state(app, RecordingState::Idle);

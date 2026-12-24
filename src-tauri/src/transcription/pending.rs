@@ -138,7 +138,7 @@ pub fn write_atomic(dir: &Path, record: &PendingDictation) -> Result<PathBuf, Wr
 }
 
 /// Owner read and write only on Unix: the file holds dictated text.
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+pub(super) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]

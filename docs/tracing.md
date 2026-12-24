@@ -210,6 +210,13 @@ anything from a missing launch line.
 | `files.swept` | **Stale audio was deleted from disk.** One line per directory (`dir`: `audio_backups` or `recordings`), removing every `.wav` last modified more than 24 hours ago: `count`, `bytes`, and `oldest_age_h`. `trigger:"launch"` always writes both lines, `count:0` included, so a session shows that the sweep ran. `trigger:"hourly"` writes only when something was removed. Before this, the only sweep ran at launch and never looked in `recordings/`, where every exit before `files.cleaned` leaves its working WAV. |
 | `dictation.recovered` | **A dictation the previous process never finished was handed back at launch.** Its text had been on disk since Whisper answered; see "When the process dies mid-dictation". `trace_id` is the dead dictation's id, so `grep <id>` joins its own lines and this one. `chars` is the length of what was handed back (the text about to be pasted when the dictation got that far, Whisper's otherwise), `age_s` the seconds since Whisper answered, `to` is `history`, or `clipboard` when history is off or refused the entry. Never the text. A WARN in `ttp.log` says the same. |
 | `pending.expired` | A pending file older than seven days was deleted unread at launch: `trace_id`, `age_s`. Recovery runs at every launch, so a file this old could not be delivered launch after launch, or the clock jumped. |
+| `refused.kept` | **A dictation whose transcription failed was kept, to be sent again.** A stage of that dictation, just before its `dictation.finish`: `bytes` of audio copied to `refused/`, `error_category`, `status_code`. See "When Groq refuses a dictation". |
+| `refused.retry` | A run that sends kept dictations again started: `trigger` (`refused` a minute after a refusal, `groq_ok` when Groq has just accepted another dictation, `hourly`, `launch`), `to_send` (audio still waiting for Groq), `to_deliver` (texts Groq already gave back that a previous run could not deliver). |
+| `refused.retry_failed` | Groq refused a kept dictation again: `trace_id`, `attempts` (retries so far), `error_category`, `status_code`, `ms`. The run stops at the first refusal: the others would meet the same key and the same network. `error_category:"empty"` means Groq answered twice with no text; the run goes on, and a second run like it drops the dictation. |
+| `dictation.retried` | **A dictation Groq had refused came back.** `trace_id` is the refused dictation's id, so `grep <id>` joins its `whisper_error` abort and this line. `chars`, `age_s` since the refusal, `attempts`, and `to`: `history`, or `clipboard` when history is off or refused the entry. Never the text. A WARN in `ttp.log` says the same. |
+| `refused.dropped` | A kept dictation was deleted without a text: `reason` is `no_speech` (Groq answered with no text in two runs), `too_long` (the endpoint will never take it) or `audio_missing` (its audio was gone and no text had been stored). |
+| `refused.expired` | A kept dictation was deleted for its age, audio and all: `trace_id`, `age_s`. Seven days without a text; fourteen when Groq had answered and only the delivery was left. A record that could not be read expires by its file's age, and its `trace_id` is then the file name. |
+| `refused.deferred` | Texts came back, but TTP was not quiet for ten seconds in five minutes, so they stay on disk, text included, for the next run: `count`. |
 | `cosmetics.state` | **Once per launch: is the Companion (sound packs, the pill's face) unlocked here, and why.** `unlocked`, and `via`: `licence`, `env` (the `TTP_COSMETICS` override maintainer builds carry) or `none`. `licence_status` is the cached licence's raw status (`active`, `expired`, …) or `null` when none was ever activated, so a lapsed licence and "never bought one" do not look alike. `legacy_trial:true` means this install once started the 4-day trial that was removed on 2026-09-11; with `unlocked:false` it explains a supporter-less user whose sounds and face went away. Written off the main thread, because both files it reads are signed and verifying them reads the keychain. |
 | `tray.copy_last` | The user picked **Copy last transcription** from the menu-bar icon. `ok:true` carries `chars` and `age_s`, the age of the copied entry in seconds; never the text. `ok:false` carries `reason`: `history_empty` (nothing to copy, which includes history being turned off) or `clipboard_write_failed` with `error`. The entry is the newest one in history, so a dictation that was dropped before `history.saved` cannot be what gets copied. |
 | `settings.snapshot` | The configuration this dictation ran under: polish, transcription language, VAD, hands-free, history, diagnostics, companion face. A dictation is a function of its settings and now says which ones. |
@@ -381,7 +388,7 @@ Every path that ends without text writes `dictation.finish` with an
 | `recording_empty` | Valid WAV, no samples. The audio callback never fired. |
 | `dead_capture` | Samples were written, and **every one of them is zero**. See below. |
 | `silent_audio` | Below the RMS floor and under 300 ms of speech windows — Whisper was skipped deliberately, to avoid it hallucinating on silence. Since 2026-09-23 the WAV is kept in `audio_backups/` (`backup_kept`) for 24 h: on that date a 46.7 s dictation with long pauses averaged 0.00489 and was deleted. |
-| `whisper_error` | The API failed. `error_category` and `status_code` say how. |
+| `whisper_error` | The API failed. `error_category` and `status_code` say how; `kept:true` means the audio is in `refused/` and will be sent again. A 401 is `invalid_api_key`; a 403 is `forbidden` (a network block, a VPN, the account), and was `invalid_api_key` before 2026-12-24. |
 | `no_speech` | Whisper returned nothing, twice. |
 | `hallucination` | Whisper returned real characters and the filter dropped all of them. |
 | `glossary_ghost` | A short recording that transcribed to nothing but dictionary words. |
@@ -437,6 +444,49 @@ exposure as `history.json`, and on macOS it is readable by its owner only. It
 respects the history setting by living only until the dictation finishes:
 with history off, nothing stays on disk after a dictation that ended normally.
 
+## When Groq refuses a dictation
+
+On 2026-12-22 Groq answered two dictations with 403 "Forbidden" (`0009-6de8`,
+23 seconds, and `0010-90e0`), with a key that worked before and after. The pill
+said the key looked invalid, and the audio sat in `audio_backups/` until the
+24-hour sweep deleted it. Nothing could send it again.
+
+Now a dictation whose transcription fails, for any reason but a recording too
+long for the endpoint, leaves a copy of the audio it sent in
+`refused/<trace-id>_<ms>.wav` with a record beside it, `<trace-id>_<ms>.json`,
+where `<ms>` is when it was refused, so two processes' trace ids cannot
+overwrite each other (`refused.kept`, and `kept:true` on the abort). The pill
+and the notification say it is kept. TTP sends it again on its own: a minute
+after the refusal, as soon as Groq accepts another dictation, every hour, and
+30 seconds after launch. One run at a time, fewest retries first and then
+oldest, so a dictation Groq keeps refusing does not stand in front of the
+others; the run stops at the first refusal. An empty answer is sent once more
+straight away, as the live pipeline does.
+
+When Groq answers, the text (Whisper's, with the dictionary applied, not
+polished) is written into the record and the audio is deleted. The text is
+delivered after ten seconds of quiet, so it never lands while a dictation is
+writing History or the clipboard: with history on it becomes a history entry,
+with history off it goes to the clipboard, and a notification says where.
+It is never pasted, because the field the user was typing in has moved on.
+Then the record is deleted and `dictation.retried` is written.
+
+So a `whisper_error` abort with `kept:true` should be followed by a
+`dictation.retried` carrying its id. If not, look for `refused.retry_failed`
+(Groq still refuses: its `error_category` says why), `refused.deferred`, or a
+`degraded` line whose site starts with `refused.`. After seven days the
+dictation is deleted (`refused.expired`); a text that came back but could not
+be delivered yet gets seven more.
+
+**Privacy.** `refused/` holds the user's voice, owner-readable only on macOS,
+until its text is delivered or for seven days at most; once Groq has answered,
+the audio is deleted and only the text stays, until it is delivered or for
+seven more days. A record that cannot be read is kept for a person to open,
+and deleted with its audio once its file is seven days old. Audio or temp
+files a dead process left without a record are removed after an hour. The
+24-hour sweep of `audio_backups/` and `recordings/` does not look in
+`refused/`.
+
 ## `degraded` — the failures that were swallowed
 
 Seven defects in this app stayed invisible for weeks because every layer
@@ -468,6 +518,10 @@ grep ' degraded ' ttp-trace.log
 | `pending.write` | The safety copy of a dictation's text could not be written; `step` is `dir`, `create`, `write`, `fsync`, `rename` or `serialize`. The dictation carries on. If the process then dies before it finishes, its words are lost, as every dictation's were before 2026-12. |
 | `pending.delete` | The safety copy of a finished or dropped dictation could not be deleted. The next launch will hand that text back although the dictation did finish. |
 | `pending.corrupt` | At launch, a pending file could not be read or parsed (`file`, `error`). **It is kept** (`kept:true`) so a person can open it, and reported again at every launch until someone does. |
+| `refused.keep` | A refused dictation could not be kept: `step` is `dir` (no app data directory) or `write` (`error` says whether the copy or the record failed). Its audio is then only in `audio_backups/`, as before 2026-12-24, and the pill says the transcription failed without promising a retry. |
+| `refused.write` | A kept dictation's record could not be updated after a retry: `trace_id`, `error`. A text Groq gave back is still delivered from memory in this run; if it is not, the audio is sent again next run. |
+| `refused.corrupt` | A record in `refused/` could not be read or parsed (`file`, `error`). It is kept (`kept:true`) and reported at every run, until its file is seven days old (`refused.expired`). |
+| `refused.deliver` | A text that came back did not reach its destination: `trace_id`, `step`, `error`. `step:"history"` falls back to the clipboard, `step:"clipboard"` keeps the record, text included, for the next run, `step:"delete"` means the text was delivered and will be delivered again. |
 | `pending.recover` | At launch, a recovered text did not reach its destination: `trace_id`, `step`, `error`. `step:"history"` falls back to the clipboard, `step:"clipboard"` keeps the file for the next launch, `step:"delete"` means the text was delivered and will be delivered again, `step:"dir"` means the app data directory was unavailable and nothing was scanned. |
 
 A `degraded` line is not an error. It is the sentence "we carried on without
@@ -531,6 +585,9 @@ grep -E 'app\.(launched|exit)' ttp-trace.log
 
 # Dictations handed back at launch after the app died mid-dictation
 grep dictation.recovered ttp-trace.log
+
+# Dictations Groq refused, and what became of them
+grep -E 'refused\.|dictation\.retried' ttp-trace.log
 ```
 
 ## When a dictation takes minutes
